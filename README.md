@@ -1,12 +1,10 @@
 <div align="center">
 
 <a href="https://github.com/joyalsiby/PureTube">
-  <img src="assets/logo.svg" width="120" height="120" alt="PureTube logo" />
+  <img src="assets/social-preview.png" width="100%" alt="PureTube — Just the video. Nothing else." />
 </a>
 
-# PureTube
-
-### Just the video. Nothing else.
+<br /><br />
 
 **An ad-free, distraction-free YouTube player for kids, parents, and anyone who wants to focus.**<br />
 No ads · No search · No Shorts · No recommendations
