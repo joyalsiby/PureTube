@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
@@ -125,6 +126,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -256,13 +258,15 @@ fun VideoPlayerScreen(
     onClosePlayer: (Long) -> Unit
 ) {
     val context = LocalContext.current
-    val activity = context as? Activity
+    val composeView = LocalView.current
+    val activity = remember(context) { context.findActivity() }
     val lifecycleOwner = LocalLifecycleOwner.current
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
 
     var isPlaying by remember { mutableStateOf(true) }
+    var playWhenReadyState by remember { mutableStateOf(true) }
     var playbackState by remember { mutableStateOf(Player.STATE_BUFFERING) }
     var currentPositionMs by remember(video.videoId) { mutableLongStateOf(if (video.isLiveStream) 0L else initialSeekPositionMs) }
     var bufferedPositionMs by remember(video.videoId) { mutableLongStateOf(if (video.isLiveStream) 0L else initialSeekPositionMs) }
@@ -397,7 +401,6 @@ fun VideoPlayerScreen(
         }
 
         onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             if (window != null) {
                 val insetsController = WindowCompat.getInsetsController(window, window.decorView)
                 insetsController.show(WindowInsetsCompat.Type.systemBars())
@@ -406,16 +409,23 @@ fun VideoPlayerScreen(
         }
     }
 
-    // Battery optimization: only hold FLAG_KEEP_SCREEN_ON while video is actively playing
-    val keepScreenAwake = isPlaying && playbackState != Player.STATE_ENDED
-    DisposableEffect(activity, keepScreenAwake) {
+    // Keep display awake while playing or actively buffering (and release on pause/end/error/exit).
+    // Held at both Window (FLAG_KEEP_SCREEN_ON) and View (keepScreenOn) levels so orientation / fullscreen
+    // transitions can never accidentally drop the screen wake lock mid-playback.
+    val keepScreenAwake = (isPlaying || (playWhenReadyState && playbackState == Player.STATE_BUFFERING)) &&
+        playbackState != Player.STATE_ENDED &&
+        playbackState != Player.STATE_IDLE &&
+        playerErrorMessage == null
+    DisposableEffect(activity, composeView, keepScreenAwake, isFullscreenLandscape) {
         val window = activity?.window
+        composeView.keepScreenOn = keepScreenAwake
         if (keepScreenAwake) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         onDispose {
+            composeView.keepScreenOn = false
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
@@ -644,8 +654,13 @@ fun VideoPlayerScreen(
     // Listen to ExoPlayer events (playback state, live tracks, DVR timeline, & error recovery)
     DisposableEffect(exoPlayer, video.videoId, video.isLiveStream, activePlaylist, activePlaylistIndex, isLoopEnabled) {
         val listener = object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                playWhenReadyState = playWhenReady
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                playWhenReadyState = exoPlayer.playWhenReady
                 onPlayerPlayingStateChanged(playing)
                 notificationManager.updateNotification()
                 syncPlayerTiming()
@@ -1247,6 +1262,7 @@ fun VideoPlayerScreen(
                     PlayerView(ctx).apply {
                         useController = false
                         useArtwork = video.isAudioOnlyLive
+                        keepScreenOn = keepScreenAwake
                         resizeMode = targetResizeMode
                         player = exoPlayer
                         subtitleView?.setApplyEmbeddedStyles(true)
@@ -1260,6 +1276,9 @@ fun VideoPlayerScreen(
                 update = { view ->
                     view.player = exoPlayer
                     view.useArtwork = video.isAudioOnlyLive
+                    if (view.keepScreenOn != keepScreenAwake) {
+                        view.keepScreenOn = keepScreenAwake
+                    }
                     if (view.resizeMode != targetResizeMode) {
                         view.resizeMode = targetResizeMode
                     }
@@ -3757,6 +3776,12 @@ private fun createAdaptiveOrProgressiveSource(
     }
     return ProgressiveMediaSource.Factory(dataSourceFactory)
         .createMediaSource(mediaItem)
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 private fun formatCompactCount(count: Long): String {
