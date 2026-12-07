@@ -4,6 +4,15 @@ This document tracks everything built, configured, and improved in the **PureTub
 
 ---
 
+## v0.3.015 — Keep Screen Awake During Video Playback Fix
+
+1. **Fixed Screen Timeout / Auto-Sleep During Active Playback ([`VideoPlayerScreen.kt`](app/src/main/java/com/puretube/player/ui/player/VideoPlayerScreen.kt)):**
+   - **Root Cause:** Entering or exiting fullscreen triggered `DisposableEffect(activity, isFullscreenLandscape)`'s `onDispose`, which cleared `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` even while playback continued, allowing Android's display timeout to turn off the screen. Brief buffering states also toggled `isPlaying` to `false` and dropped the wake lock.
+   - **Fix:** Removed the rogue `clearFlags(FLAG_KEEP_SCREEN_ON)` from the fullscreen orientation effect, kept the screen awake while actively playing or buffering (`playWhenReady && STATE_BUFFERING`), applied `keepScreenOn` at both Window and View (`LocalView` + `PlayerView`) levels, and unwrapped `ContextWrapper` cleanly to guarantee `Activity` window access—while still releasing the wake lock on pause, playback end, error, or player exit to preserve battery.
+   - Bumped version to **`v0.3.015`** (`versionCode = 18`, `versionName = "0.3.015"`).
+
+---
+
 ## v0.3.014 — YouTube Live Stream Support (HLS/DASH, Live Edge, DVR & Track Switching)
 
 1. **YouTube Live Broadcast Extraction & Anti-Throttle Bypass for Manifests ([`YoutubeStreamExtractor.kt`](app/src/main/java/com/puretube/player/extractor/YoutubeStreamExtractor.kt), [`YoutubeHttpDataSource.kt`](app/src/main/java/com/puretube/player/extractor/YoutubeHttpDataSource.kt)):**

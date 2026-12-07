@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.ChildCare
 import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -92,6 +93,18 @@ data class VersionReleaseNote(
 object AppReleaseNotes {
 
     val allReleases: List<VersionReleaseNote> = listOf(
+        VersionReleaseNote(
+            versionName = "0.3.015",
+            title = "Keep Screen Awake During Video Playback Fix",
+            summary = "Fixed an issue where the phone display could dim or turn off via system screen timeout while watching videos or live streams.",
+            highlights = listOf(
+                ReleaseHighlightItem(
+                    icon = Icons.Rounded.BrightnessHigh,
+                    title = "Reliable Keep-Screen-On During Playback & Fullscreen",
+                    description = "Fixed fullscreen/orientation transitions accidentally clearing FLAG_KEEP_SCREEN_ON, held the screen wake lock during active buffering, and enforced view-level keepScreenOn on PlayerView while still releasing it cleanly on pause or video end."
+                )
+            )
+        ),
         VersionReleaseNote(
             versionName = "0.3.014",
             title = "YouTube Live Stream Support (HLS/DASH, DVR & Live Edge)",

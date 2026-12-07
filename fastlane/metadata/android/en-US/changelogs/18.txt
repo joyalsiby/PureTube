@@ -1,0 +1,2 @@
+- Fixed an issue where the phone display could turn off from system screen timeout while watching videos or live streams, especially after toggling fullscreen or during brief buffering.
+- Enforced keep-screen-on at both Window and PlayerView levels during active playback while still releasing it cleanly when paused or finished.
