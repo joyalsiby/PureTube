@@ -91,6 +91,18 @@ object AppReleaseNotes {
 
     val allReleases: List<VersionReleaseNote> = listOf(
         VersionReleaseNote(
+            versionName = "0.3.013",
+            title = "Adaptive Launcher Icon Safe-Zone Fix",
+            summary = "Refined PureTube's Android Adaptive Icon and Android 13+ monochrome themed icon proportions so the shield sits cleanly inside all launcher masks.",
+            highlights = listOf(
+                ReleaseHighlightItem(
+                    icon = Icons.Rounded.FitScreen,
+                    title = "Proper Android Adaptive Icon Safe-Zone Padding",
+                    description = "Scaled the adaptive foreground and monochrome shield layers to match Android's Material keyline (~46dp inside the 72dp visible mask) with optical centering, preventing edge clipping in circular, squircle, and rounded-square app drawers."
+                )
+            )
+        ),
+        VersionReleaseNote(
             versionName = "0.3.012",
             title = "Gradle Wrapper SHA-256 Integrity Verification for F-Droid",
             summary = "Added official distributionSha256Sum verification to the Gradle wrapper for F-Droid compliance and reproducible build security.",

@@ -4,6 +4,14 @@ This document tracks everything built, configured, and improved in the **PureTub
 
 ---
 
+## v0.3.013 — Android Adaptive Launcher Icon Safe-Zone Fix
+
+1. **Android Adaptive & Monochrome Launcher Icon Safe-Zone Alignment ([`ic_launcher_foreground.xml`](app/src/main/res/drawable/ic_launcher_foreground.xml), [`ic_launcher_monochrome.xml`](app/src/main/res/drawable/ic_launcher_monochrome.xml)):**
+   - Scaled the PureTube shield foreground and Android 13+ monochrome themed icon layers (`0.72×` with `+1dp` optical vertical centering, `~46dp` inside Android's `72dp` visible / `66dp` safe zone) so the icon no longer crowds or clips against circular, squircle, or rounded-square launcher masks.
+   - Bumped version to **`v0.3.013`** (`versionCode = 16`, `versionName = "0.3.013"`).
+
+---
+
 ## v0.3.012 — Gradle Wrapper SHA-256 Integrity Verification (F-Droid RFP Compliance)
 
 1. **F-Droid Inclusion Compliance & Supply Chain Security ([`gradle-wrapper.properties`](gradle/wrapper/gradle-wrapper.properties)):**

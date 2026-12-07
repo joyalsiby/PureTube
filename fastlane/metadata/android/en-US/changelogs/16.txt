@@ -1,0 +1,1 @@
+- Fixed Android Adaptive Icon and Android 13+ monochrome themed icon safe-zone proportions so the PureTube shield sits cleanly inside circular, squircle, and rounded-square launcher masks.
