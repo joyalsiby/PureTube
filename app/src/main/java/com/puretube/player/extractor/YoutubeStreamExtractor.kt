@@ -73,6 +73,8 @@ data class ExtractedVideo(
     val uploaderName: String,
     val thumbnailUrl: String,
     val durationSeconds: Long,
+    val isLiveStream: Boolean = false,
+    val isAudioOnlyLive: Boolean = false,
     val description: String = "",
     val viewCount: Long = -1L,
     val uploadDate: String = "",
@@ -98,7 +100,7 @@ object YoutubeStreamExtractor {
 
         // Regex matching standard watch, short, embed, live, or youtu.be URLs
         val urlPattern = Pattern.compile(
-            "(https?://(?:www\\.|m\\.)?(?:youtube\\.com/(?:watch\\?[^\\s]*v=|shorts/|embed/|live/)|youtu\\.be/)([a-zA-Z0-9_-]{11})[^\\s]*)",
+            "(https?://(?:www\\.|m\\.|music\\.)?(?:youtube\\.com/(?:watch\\?[^\\s]*v=|shorts/|embed/|live/)|youtu\\.be/)([a-zA-Z0-9_-]{11})[^\\s]*)",
             Pattern.CASE_INSENSITIVE
         )
         val matcher = urlPattern.matcher(trimmed)
@@ -219,102 +221,136 @@ object YoutubeStreamExtractor {
             val videoId = runCatching { extractor.id }.getOrDefault("")
             val title = runCatching { extractor.name }.getOrDefault("YouTube Video").ifBlank { "YouTube Video" }
             val uploaderName = runCatching { extractor.uploaderName }.getOrDefault("YouTube").ifBlank { "YouTube" }
-            val durationSeconds = runCatching { extractor.length }.getOrDefault(0L).coerceAtLeast(0L)
+            val streamType = runCatching { extractor.streamType }.getOrDefault(StreamType.VIDEO_STREAM)
+            val isLiveStream = streamType == StreamType.LIVE_STREAM ||
+                streamType == StreamType.AUDIO_LIVE_STREAM
+            val isAudioOnlyLive = streamType == StreamType.AUDIO_LIVE_STREAM
+            val durationSeconds = if (isLiveStream) {
+                0L
+            } else {
+                runCatching { extractor.length }.getOrDefault(0L).coerceAtLeast(0L)
+            }
             val viewCount = runCatching { extractor.viewCount }.getOrDefault(-1L)
             val likeCount = runCatching { extractor.likeCount }.getOrDefault(-1L)
             val uploadDate = runCatching { extractor.textualUploadDate }.getOrNull()?.trim().orEmpty()
             val rawDescription = runCatching { extractor.description?.content }.getOrNull().orEmpty()
             val cleanDescription = formatDescriptionText(rawDescription)
-            val chapters = extractChapters(extractor, cleanDescription, durationSeconds)
-            val streamType = runCatching { extractor.streamType }.getOrDefault(StreamType.VIDEO_STREAM)
-            val hlsUrl = if (streamType == StreamType.LIVE_STREAM) {
-                runCatching { extractor.hlsUrl }.getOrNull()?.takeIf { it.isNotBlank() }
+            val chapters = if (isLiveStream) {
+                emptyList()
             } else {
-                runCatching { extractor.hlsUrl }.getOrNull()?.takeIf { it.isNotBlank() }
+                extractChapters(extractor, cleanDescription, durationSeconds)
             }
+            val hlsUrl = runCatching { extractor.hlsUrl }.getOrNull()?.takeIf { it.isNotBlank() }
             val dashUrl = runCatching { extractor.dashMpdUrl }.getOrNull()?.takeIf { it.isNotBlank() }
 
-            val rawAudioStreams = runCatching { extractor.audioStreams }.getOrDefault(emptyList())
-                .filter { it.content.isNotEmpty() && it.isUrl }
+            val audioTracks: List<AudioTrackOption>
+            val bestAudioUrl: String?
+            val sortedQualities: List<VideoQualityOption>
 
-            // Group audio streams by language/track so we can offer YouTube's multi-language audio switch
-            // (e.g., Original vs English Dubbed vs Spanish, etc.) and always default to Original.
-            val audioTracks = buildAudioTrackOptions(rawAudioStreams, durationSeconds)
-
-            // Default audio is ALWAYS the original track (or first sorted track)
-            val defaultAudioTrack = audioTracks.firstOrNull { it.isOriginal } ?: audioTracks.firstOrNull()
-            val bestAudioUrl = defaultAudioTrack?.audioUrl
-
-            val qualityMap = linkedMapOf<String, VideoQualityOption>()
-
-            // 1. Adaptive Video-only streams (1080p, 1440p, 4K, 720p60, 480p, 360p, etc.)
-            // Using adaptive streams paired with audioTracks allows switching audio tracks at ANY resolution!
-            val videoOnlyStreams = runCatching { extractor.videoOnlyStreams }.getOrDefault(emptyList())
-            if (bestAudioUrl != null) {
-                videoOnlyStreams
-                    .filter { it.content.isNotEmpty() && it.isUrl }
-                    // Strictly prioritize hardware-decoded AVC1 (H.264) -> VP9 -> AV1 first to avoid software decoding heat
-                    .sortedWith(
-                        compareByDescending<VideoStream> { parseHeight(it.resolution) }
-                            .thenByDescending { videoCodecRank(it.codec) }
-                            .thenBy { if (it.fps in 1..30) 0 else 1 } // Prefer 30fps over 60fps when sharing the same label
-                            .thenByDescending { it.format?.suffix.equals("mp4", ignoreCase = true) }
+            if (isLiveStream) {
+                // Live streams MUST play via their live HLS (.m3u8) or DASH (.mpd) manifest.
+                // Raw adaptiveFormats URLs on live broadcasts lack init/index ranges and cannot be
+                // played progressively; ExoPlayer exposes all live qualities & tracks from the manifest.
+                if (hlsUrl.isNullOrEmpty() && dashUrl.isNullOrEmpty()) {
+                    throw IllegalStateException(
+                        "No playable live stream found. This broadcast may be offline or not started yet."
                     )
+                }
+                audioTracks = emptyList()
+                bestAudioUrl = null
+                sortedQualities = emptyList()
+            } else {
+                val rawAudioStreams = runCatching { extractor.audioStreams }.getOrDefault(emptyList())
+                    .filter { it.content.isNotEmpty() && (it.isUrl || it.deliveryMethod == DeliveryMethod.DASH) }
+
+                // Group audio streams by language/track so we can offer YouTube's multi-language audio switch
+                // (e.g., Original vs English Dubbed vs Spanish, etc.) and always default to Original.
+                audioTracks = buildAudioTrackOptions(rawAudioStreams, durationSeconds, cleanUrl)
+
+                // Default audio is ALWAYS the original track (or first sorted track)
+                val defaultAudioTrack = audioTracks.firstOrNull { it.isOriginal } ?: audioTracks.firstOrNull()
+                bestAudioUrl = defaultAudioTrack?.audioUrl
+
+                val qualityMap = linkedMapOf<String, VideoQualityOption>()
+
+                // 1. Adaptive Video-only streams (1080p, 1440p, 4K, 720p60, 480p, 360p, etc.)
+                // Using adaptive streams paired with audioTracks allows switching audio tracks at ANY resolution!
+                val videoOnlyStreams = runCatching { extractor.videoOnlyStreams }.getOrDefault(emptyList())
+                if (bestAudioUrl != null) {
+                    videoOnlyStreams
+                        .filter { it.content.isNotEmpty() && (it.isUrl || it.deliveryMethod == DeliveryMethod.DASH) }
+                        // Strictly prioritize hardware-decoded AVC1 (H.264) -> VP9 -> AV1 first to avoid software decoding heat
+                        .sortedWith(
+                            compareByDescending<VideoStream> { parseHeight(it.resolution) }
+                                .thenByDescending { videoCodecRank(it.codec) }
+                                .thenBy { if (it.fps in 1..30) 0 else 1 } // Prefer 30fps over 60fps when sharing the same label
+                                .thenByDescending { it.format?.suffix.equals("mp4", ignoreCase = true) }
+                        )
+                        .forEach { stream ->
+                            val res = stream.resolution.ifEmpty { "${stream.height}p" }
+                            if (res.isNotEmpty() && !qualityMap.containsKey(res)) {
+                                val dashManifest = buildDashManifestForVideo(stream, durationSeconds)
+                                if (stream.isUrl || !dashManifest.isNullOrBlank()) {
+                                    qualityMap[res] = VideoQualityOption(
+                                        label = res,
+                                        resolutionHeight = parseHeight(res),
+                                        fps = stream.fps.takeIf { it > 0 } ?: 30,
+                                        codec = stream.codec,
+                                        videoUrl = if (stream.isUrl) stream.content else cleanUrl,
+                                        isVideoOnly = true,
+                                        audioUrl = bestAudioUrl,
+                                        dashManifestXml = dashManifest
+                                    )
+                                }
+                            }
+                        }
+                }
+
+                // 2. Muxed Video+Audio streams (fallback if adaptive stream for a resolution isn't present)
+                val muxedStreams = runCatching { extractor.videoStreams }.getOrDefault(emptyList())
+                muxedStreams
+                    .filter { it.content.isNotEmpty() && (it.isUrl || it.deliveryMethod == DeliveryMethod.DASH) }
+                    .sortedByDescending { parseHeight(it.resolution) }
                     .forEach { stream ->
                         val res = stream.resolution.ifEmpty { "${stream.height}p" }
                         if (res.isNotEmpty() && !qualityMap.containsKey(res)) {
-                            val dashManifest = buildDashManifestForVideo(stream, durationSeconds)
-                            qualityMap[res] = VideoQualityOption(
-                                label = res,
-                                resolutionHeight = parseHeight(res),
-                                fps = stream.fps.takeIf { it > 0 } ?: 30,
-                                codec = stream.codec,
-                                videoUrl = stream.content,
-                                isVideoOnly = true,
-                                audioUrl = bestAudioUrl,
-                                dashManifestXml = dashManifest
-                            )
+                            val dashManifest = if (!stream.isUrl) {
+                                buildDashManifestForVideo(stream, durationSeconds)
+                            } else {
+                                null
+                            }
+                            if (stream.isUrl || !dashManifest.isNullOrBlank()) {
+                                qualityMap[res] = VideoQualityOption(
+                                    label = res,
+                                    resolutionHeight = parseHeight(res),
+                                    fps = stream.fps.takeIf { it > 0 } ?: 30,
+                                    codec = stream.codec,
+                                    videoUrl = if (stream.isUrl) stream.content else cleanUrl,
+                                    isVideoOnly = false,
+                                    audioUrl = null,
+                                    dashManifestXml = dashManifest
+                                )
+                            }
                         }
                     }
-            }
 
-            // 2. Muxed Video+Audio streams (fallback if adaptive stream for a resolution isn't present)
-            val muxedStreams = runCatching { extractor.videoStreams }.getOrDefault(emptyList())
-            muxedStreams
-                .filter { it.content.isNotEmpty() && it.isUrl }
-                .sortedByDescending { parseHeight(it.resolution) }
-                .forEach { stream ->
-                    val res = stream.resolution.ifEmpty { "${stream.height}p" }
-                    if (res.isNotEmpty() && !qualityMap.containsKey(res)) {
-                        qualityMap[res] = VideoQualityOption(
-                            label = res,
-                            resolutionHeight = parseHeight(res),
-                            fps = stream.fps.takeIf { it > 0 } ?: 30,
-                            codec = stream.codec,
-                            videoUrl = stream.content,
-                            isVideoOnly = false,
-                            audioUrl = null,
-                            dashManifestXml = null
-                        )
-                    }
+                sortedQualities = qualityMap.values.sortedWith(
+                    compareByDescending<VideoQualityOption> { it.resolutionHeight }
+                        .thenByDescending { it.fps }
+                )
+
+                if (sortedQualities.isEmpty() && hlsUrl.isNullOrEmpty() && dashUrl.isNullOrEmpty()) {
+                    throw IllegalStateException("No playable video streams found for this video.")
                 }
 
-            val sortedQualities = qualityMap.values.sortedWith(
-                compareByDescending<VideoQualityOption> { it.resolutionHeight }
-                    .thenByDescending { it.fps }
-            )
-
-            if (sortedQualities.isEmpty() && hlsUrl.isNullOrEmpty()) {
-                throw IllegalStateException("No playable video streams found for this video.")
+                // Kick off parallel RAM preloading of the default startup video + audio stream prefixes
+                // immediately while the UI transitions to VideoPlayerScreen!
+                val startupQuality = selectDefaultStartupQuality(sortedQualities)
+                YoutubeStreamPreloader.preloadStreams(
+                    videoUrl = startupQuality?.videoUrl,
+                    audioUrl = bestAudioUrl
+                )
             }
-
-            // Kick off parallel RAM preloading of the default startup video + audio stream prefixes
-            // immediately while the UI transitions to VideoPlayerScreen!
-            val startupQuality = selectDefaultStartupQuality(sortedQualities)
-            YoutubeStreamPreloader.preloadStreams(
-                videoUrl = startupQuality?.videoUrl,
-                audioUrl = bestAudioUrl
-            )
 
             // Extract subtitles / closed captions (prefer WebVTT for clean Media3 rendering, fallback to TTML)
             val captions = extractCaptions(extractor)
@@ -332,6 +368,8 @@ object YoutubeStreamExtractor {
                 uploaderName = uploaderName,
                 thumbnailUrl = bestThumbnail,
                 durationSeconds = durationSeconds,
+                isLiveStream = isLiveStream,
+                isAudioOnlyLive = isAudioOnlyLive,
                 description = cleanDescription,
                 viewCount = viewCount,
                 uploadDate = uploadDate,
@@ -423,7 +461,8 @@ object YoutubeStreamExtractor {
 
     private fun buildAudioTrackOptions(
         streams: List<AudioStream>,
-        durationSeconds: Long
+        durationSeconds: Long,
+        fallbackUrl: String
     ): List<AudioTrackOption> {
         if (streams.isEmpty()) return emptyList()
 
@@ -491,7 +530,7 @@ object YoutubeStreamExtractor {
             AudioTrackOption(
                 id = groupKey,
                 label = cleanLabel,
-                audioUrl = bestStream.content,
+                audioUrl = if (bestStream.isUrl) bestStream.content else fallbackUrl,
                 isOriginal = isOriginal,
                 languageCode = locale?.language,
                 bitrate = bestStream.averageBitrate,

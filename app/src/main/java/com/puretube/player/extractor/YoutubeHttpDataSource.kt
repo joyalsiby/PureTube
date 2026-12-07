@@ -20,6 +20,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -65,6 +66,11 @@ object YoutubeStreamPreloader {
     }
 
     fun preloadPrefixAsync(url: String, byteCount: Int) {
+        val parsedUri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        // Only prefetch VOD progressive/DASH /videoplayback URLs — never live manifests or segments
+        if (!YoutubeHttpDataSource.isRangeQueryGoogleVideoUrl(parsedUri)) {
+            return
+        }
         val cacheKey = normalizeStreamKey(url)
         if (completedCache.containsKey(cacheKey) || inFlightTasks.containsKey(cacheKey)) {
             return
@@ -130,7 +136,7 @@ object YoutubeStreamPreloader {
             .header("Origin", "https://www.youtube.com")
             .header("Referer", "https://www.youtube.com/")
 
-        if (!YoutubeHttpDataSource.isGoogleVideoUrl(uri)) {
+        if (!YoutubeHttpDataSource.isRangeQueryGoogleVideoUrl(uri)) {
             requestBuilder.header("Range", "bytes=0-$endByte")
         }
 
@@ -194,27 +200,82 @@ class YoutubeHttpDataSource(
             return host.contains("googlevideo.com")
         }
 
+        /**
+         * Returns true ONLY for query-parameterized VOD `/videoplayback?...` URLs on `googlevideo.com`
+         * that support YouTube's `&range=start-end` anti-throttling parameter.
+         *
+         * Returns false for:
+         * - `manifest.googlevideo.com` (HLS `.m3u8` and DASH `.mpd` playlists)
+         * - Path-encoded HLS/DASH segments (`/videoplayback/id/.../file/seg.ts`, `/sq/...`)
+         * - Live broadcast / sequence-addressed segments (`sq=`, `source=yt_live_broadcast`, `live=1`)
+         */
+        fun isRangeQueryGoogleVideoUrl(uri: Uri): Boolean {
+            val host = uri.host?.lowercase().orEmpty()
+            if (!host.contains("googlevideo.com")) return false
+            if (host.startsWith("manifest.")) return false
+
+            val path = uri.path?.lowercase().orEmpty()
+            if (path != "/videoplayback") return false
+
+            val query = uri.encodedQuery.orEmpty()
+            if (query.isEmpty()) return false
+
+            val lowerQuery = query.lowercase()
+            if (lowerQuery.contains("sq=") ||
+                lowerQuery.contains("source=yt_live_broadcast") ||
+                lowerQuery.contains("live=1")
+            ) {
+                return false
+            }
+
+            return true
+        }
+
         fun extractClen(uri: Uri): Long {
             return runCatching {
                 uri.getQueryParameter("clen")?.toLongOrNull() ?: C.LENGTH_UNSET.toLong()
             }.getOrDefault(C.LENGTH_UNSET.toLong())
         }
 
+        private val PATH_CLIENT_REGEX = Regex("/c/([^/?]+)", RegexOption.IGNORE_CASE)
+
+        private fun extractClientParam(uri: Uri): String? {
+            val queryClient = runCatching { uri.getQueryParameter("c") }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+            if (queryClient != null) return queryClient.uppercase()
+
+            val path = uri.path.orEmpty()
+            val pathMatch = PATH_CLIENT_REGEX.find(path)
+            return pathMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }?.uppercase()
+        }
+
         fun resolveUserAgentForUrl(uri: Uri): String {
-            val clientName = runCatching { uri.getQueryParameter("c")?.uppercase() }.getOrNull()
+            val urlStr = uri.toString()
             return when {
-                clientName == null -> UA_WEB
-                clientName.startsWith("IOS") -> UA_IOS
-                clientName == "ANDROID_VR" -> UA_ANDROID_VR
-                clientName.startsWith("ANDROID") -> UA_ANDROID
-                clientName.startsWith("TVHTML5") -> UA_TVHTML5
-                else -> UA_WEB
+                YoutubeParsingHelper.isVisionOsStreamingUrl(urlStr) ->
+                    YoutubeParsingHelper.getVisionOsUserAgent(null)
+                YoutubeParsingHelper.isIosStreamingUrl(urlStr) ->
+                    YoutubeParsingHelper.getIosUserAgent(null)
+                YoutubeParsingHelper.isAndroidStreamingUrl(urlStr) ->
+                    YoutubeParsingHelper.getAndroidUserAgent(null)
+                else -> {
+                    val clientName = extractClientParam(uri)
+                    when {
+                        clientName == null -> UA_WEB
+                        clientName.startsWith("VISIONOS") -> YoutubeParsingHelper.getVisionOsUserAgent(null)
+                        clientName.startsWith("IOS") -> YoutubeParsingHelper.getIosUserAgent(null)
+                        clientName == "ANDROID_VR" -> UA_ANDROID_VR
+                        clientName.startsWith("ANDROID") -> YoutubeParsingHelper.getAndroidUserAgent(null)
+                        clientName.startsWith("TVHTML5") -> UA_TVHTML5
+                        else -> UA_WEB
+                    }
+                }
             }
         }
 
         fun buildRangedGoogleVideoUrl(uri: Uri, start: Long, endInclusive: Long): String {
             val baseStr = uri.toString()
-            if (!isGoogleVideoUrl(uri)) return baseStr
+            if (!isRangeQueryGoogleVideoUrl(uri)) return baseStr
             // Strip any existing &range=... parameter before appending the bounded range
             val cleanBase = baseStr.replace(Regex("([?&])range=[^&]*&?"), "$1")
                 .trimEnd('&', '?')
@@ -244,21 +305,21 @@ class YoutubeHttpDataSource(
         transferInitializing(dataSpec)
 
         baseUri = dataSpec.uri
-        isGoogleVideoStream = isGoogleVideoUrl(baseUri)
+        isGoogleVideoStream = isRangeQueryGoogleVideoUrl(baseUri)
         nextReadPosition = dataSpec.position
         chunksLoadedCount = 0
 
         val urlClen = if (isGoogleVideoStream) extractClen(baseUri) else C.LENGTH_UNSET.toLong()
 
         try {
-            if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                // Bounded range request (used by DashMediaSource for init, sidx, and media segments)
+            if (isGoogleVideoStream && dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                // Bounded range request on VOD googlevideo.com (used by DashMediaSource for init, sidx, and media segments)
                 isChunkedOpenEnded = false
                 bytesRemaining = dataSpec.length
                 targetEndPositionExclusive = dataSpec.position + dataSpec.length
                 openBoundedStream(dataSpec.position, targetEndPositionExclusive - 1L, dataSpec)
             } else if (isGoogleVideoStream) {
-                // Open-ended request on googlevideo.com (used by ProgressiveMediaSource):
+                // Open-ended request on VOD googlevideo.com (used by ProgressiveMediaSource):
                 // Convert into bounded &range=start-end chunks to avoid YouTube CDN throttling!
                 isChunkedOpenEnded = true
                 if (urlClen > 0L && dataSpec.position < urlClen) {
@@ -270,7 +331,7 @@ class YoutubeHttpDataSource(
                 }
                 openNextChunk(dataSpec)
             } else {
-                // Standard non-googlevideo HTTP request (e.g. subtitles / HLS playlists)
+                // Standard HTTP request: live HLS/DASH manifests, live media segments, post-live segments, & subtitles
                 isChunkedOpenEnded = false
                 openStandardHttpStream(dataSpec)
             }
@@ -426,6 +487,7 @@ class YoutubeHttpDataSource(
         val requestBuilder = Request.Builder()
             .url(baseUri.toString())
             .header("User-Agent", resolveUserAgentForUrl(baseUri))
+            .header("Accept", "*/*")
 
         for ((k, v) in spec.httpRequestHeaders) {
             requestBuilder.header(k, v)

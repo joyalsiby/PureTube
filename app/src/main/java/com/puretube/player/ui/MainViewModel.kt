@@ -204,10 +204,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } ?: extracted.audioTracks.firstOrNull()
 
                 val existing = historyDao.getByVideoId(extracted.videoId)
-                val startPosition = if (resumePositionMs > 0L) {
-                    resumePositionMs
-                } else {
-                    existing?.lastPositionMs?.takeIf {
+                val startPosition = when {
+                    extracted.isLiveStream -> 0L
+                    resumePositionMs > 0L -> resumePositionMs
+                    else -> existing?.lastPositionMs?.takeIf {
                         extracted.durationSeconds > 0 && it < (extracted.durationSeconds * 950L)
                     } ?: 0L
                 }
@@ -240,7 +240,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         selectedQuality = defaultQuality,
                         selectedAudioTrack = defaultAudioTrack,
                         selectedCaption = null,
-                        playbackSpeed = currentSettings.defaultPlaybackSpeed,
+                        playbackSpeed = if (extracted.isLiveStream) 1.0f else currentSettings.defaultPlaybackSpeed,
                         backgroundPlayEnabled = currentSettings.backgroundPlayEnabled,
                         initialSeekPositionMs = startPosition
                     )
@@ -344,6 +344,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun savePlaybackProgress(videoId: String, positionMs: Long) {
         if (!preferences.settings.value.saveWatchHistory) return
+        val active = _uiState.value.activeVideo
+        if (active != null && active.videoId == videoId && active.isLiveStream) return
         viewModelScope.launch {
             historyDao.updateProgress(videoId, positionMs)
         }
@@ -351,7 +353,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closePlayer(finalPositionMs: Long) {
         val currentVideo = _uiState.value.activeVideo
-        if (currentVideo != null && finalPositionMs >= 0L) {
+        if (currentVideo != null && !currentVideo.isLiveStream && finalPositionMs >= 0L) {
             savePlaybackProgress(currentVideo.videoId, finalPositionMs)
         }
         _uiState.update {

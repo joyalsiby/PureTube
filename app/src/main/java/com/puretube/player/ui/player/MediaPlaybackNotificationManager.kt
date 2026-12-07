@@ -13,6 +13,7 @@ import android.os.Build
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -103,7 +104,12 @@ class MediaPlaybackNotificationManager(
             when (intent?.action) {
                 ACTION_PLAY_PAUSE -> {
                     if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                        exoPlayer.seekTo(0L)
+                        if (exoPlayer.isCurrentMediaItemLive) {
+                            exoPlayer.seekToDefaultPosition()
+                            exoPlayer.prepare()
+                        } else {
+                            exoPlayer.seekTo(0L)
+                        }
                         exoPlayer.play()
                     } else if (exoPlayer.isPlaying) {
                         exoPlayer.pause()
@@ -113,15 +119,23 @@ class MediaPlaybackNotificationManager(
                     updateNotification()
                 }
                 ACTION_REWIND_10 -> {
-                    val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                    exoPlayer.seekTo(target)
-                    updateNotification()
+                    if (!exoPlayer.isCurrentMediaItemLive || exoPlayer.isCurrentMediaItemSeekable) {
+                        val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+                        exoPlayer.seekTo(target)
+                        updateNotification()
+                    }
                 }
                 ACTION_FORWARD_10 -> {
-                    val maxDur = exoPlayer.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-                    val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                    exoPlayer.seekTo(target)
-                    updateNotification()
+                    if (!exoPlayer.isCurrentMediaItemLive || exoPlayer.isCurrentMediaItemSeekable) {
+                        val maxDur = exoPlayer.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: Long.MAX_VALUE
+                        val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+                        if (exoPlayer.isCurrentMediaItemLive && maxDur != Long.MAX_VALUE && maxDur - target <= 10_000L) {
+                            exoPlayer.seekToDefaultPosition()
+                        } else {
+                            exoPlayer.seekTo(target)
+                        }
+                        updateNotification()
+                    }
                 }
                 ACTION_STOP_CLOSE -> {
                     exoPlayer.pause()
@@ -211,11 +225,16 @@ class MediaPlaybackNotificationManager(
             )
 
             val isPlaying = exoPlayer.isPlaying
+            val contentSubtitle = if (exoPlayer.isCurrentMediaItemLive) {
+                "LIVE · $uploaderName"
+            } else {
+                uploaderName
+            }
 
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentTitle(videoTitle)
-                .setContentText(uploaderName)
+                .setContentText(contentSubtitle)
                 .setSubText("PureTube")
                 .setContentIntent(openAppIntent)
                 .setDeleteIntent(stopClosePending)

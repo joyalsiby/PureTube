@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ClosedCaptionDisabled
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CropFree
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FastForward
@@ -75,6 +76,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Replay
@@ -145,8 +147,13 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -193,6 +200,30 @@ private enum class GestureHudType {
     BRIGHTNESS, VOLUME
 }
 
+private data class LiveQualityTrack(
+    val id: String,
+    val label: String,
+    val height: Int,
+    val fps: Int,
+    val group: TrackGroup,
+    val trackIndex: Int
+)
+
+private data class LiveAudioTrack(
+    val id: String,
+    val label: String,
+    val group: TrackGroup,
+    val trackIndex: Int
+)
+
+private data class LiveCaptionTrack(
+    val id: String,
+    val label: String,
+    val languageCode: String,
+    val group: TrackGroup,
+    val trackIndex: Int
+)
+
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -233,11 +264,30 @@ fun VideoPlayerScreen(
 
     var isPlaying by remember { mutableStateOf(true) }
     var playbackState by remember { mutableStateOf(Player.STATE_BUFFERING) }
-    var currentPositionMs by remember(video.videoId) { mutableLongStateOf(initialSeekPositionMs) }
-    var bufferedPositionMs by remember(video.videoId) { mutableLongStateOf(initialSeekPositionMs) }
+    var currentPositionMs by remember(video.videoId) { mutableLongStateOf(if (video.isLiveStream) 0L else initialSeekPositionMs) }
+    var bufferedPositionMs by remember(video.videoId) { mutableLongStateOf(if (video.isLiveStream) 0L else initialSeekPositionMs) }
     var durationMs by remember(video.videoId) { mutableLongStateOf(video.durationSeconds * 1000L) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPositionFraction by remember { mutableFloatStateOf(0f) }
+
+    // Live Stream Playback, DVR Window, Track Switching & Error Recovery States
+    val timelineWindow = remember { Timeline.Window() }
+    var isLiveStreamActive by remember(video.videoId) { mutableStateOf(video.isLiveStream) }
+    var isLiveSeekable by remember(video.videoId) { mutableStateOf(false) }
+    var behindLiveMs by remember(video.videoId) { mutableLongStateOf(0L) }
+    var liveSourceAttempt by remember(video.videoId) { mutableIntStateOf(0) }
+    var reloadTrigger by remember(video.videoId) { mutableIntStateOf(0) }
+    var playerErrorMessage by remember(video.videoId) { mutableStateOf<String?>(null) }
+
+    var liveQualityTracks by remember(video.videoId) { mutableStateOf<List<LiveQualityTrack>>(emptyList()) }
+    var selectedLiveQualityId by remember(video.videoId) { mutableStateOf<String?>(null) }
+    var activeAutoVideoLabel by remember(video.videoId) { mutableStateOf<String?>(null) }
+    var liveAudioTracks by remember(video.videoId) { mutableStateOf<List<LiveAudioTrack>>(emptyList()) }
+    var selectedLiveAudioId by remember(video.videoId) { mutableStateOf<String?>(null) }
+    var liveCaptionTracks by remember(video.videoId) { mutableStateOf<List<LiveCaptionTrack>>(emptyList()) }
+    var selectedLiveCaptionId by remember(video.videoId) { mutableStateOf<String?>(null) }
+
+    val isAtLiveEdge = !isLiveSeekable || behindLiveMs <= 15_000L
 
     var controlsVisible by remember { mutableStateOf(true) }
     var isFullscreenLandscape by remember { mutableStateOf(initialFullscreenLandscape) }
@@ -370,21 +420,54 @@ fun VideoPlayerScreen(
         }
     }
 
-    // Load or switch quality, audio track, or caption stream seamlessly
+    // Helper to keep VOD and Live DVR window timestamps synchronized with ExoPlayer
+    val syncPlayerTiming: () -> Unit = {
+        val liveNow = video.isLiveStream || exoPlayer.isCurrentMediaItemLive
+        isLiveStreamActive = liveNow
+        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        currentPositionMs = pos
+        bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(pos)
+
+        val timeline = exoPlayer.currentTimeline
+        if (liveNow && !timeline.isEmpty && exoPlayer.currentMediaItemIndex in 0 until timeline.windowCount) {
+            timeline.getWindow(exoPlayer.currentMediaItemIndex, timelineWindow)
+            val winDur = timelineWindow.durationMs.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+            durationMs = winDur
+            isLiveSeekable = timelineWindow.isSeekable && winDur > 15_000L
+            val liveEdgePos = when {
+                timelineWindow.defaultPositionMs != C.TIME_UNSET && timelineWindow.defaultPositionMs > 0L ->
+                    timelineWindow.defaultPositionMs
+                winDur > 0L -> winDur
+                else -> pos
+            }
+            behindLiveMs = (liveEdgePos - pos).coerceAtLeast(0L)
+        } else {
+            isLiveSeekable = exoPlayer.isCurrentMediaItemSeekable
+            behindLiveMs = 0L
+            if (exoPlayer.duration > 0L && exoPlayer.duration != C.TIME_UNSET) {
+                durationMs = exoPlayer.duration
+            }
+        }
+    }
+
+    // Load or switch quality, audio track, caption, or live HLS/DASH manifest seamlessly
     LaunchedEffect(
         video.videoId,
         selectedQuality?.videoUrl,
         selectedAudioTrack?.id,
-        selectedCaption?.id
+        selectedCaption?.id,
+        liveSourceAttempt,
+        reloadTrigger
     ) {
         val isNewVideo = loadedVideoId != video.videoId
         loadedVideoId = video.videoId
+        playerErrorMessage = null
 
         val mediaMetadata = MediaMetadata.Builder()
             .setTitle(video.title)
             .setArtist(video.uploaderName)
             .setDisplayTitle(video.title)
-            .setSubtitle(video.uploaderName)
+            .setSubtitle(if (video.isLiveStream) "LIVE · ${video.uploaderName}" else video.uploaderName)
             .apply {
                 if (video.thumbnailUrl.isNotBlank()) {
                     setArtworkUri(Uri.parse(video.thumbnailUrl))
@@ -402,57 +485,92 @@ fun VideoPlayerScreen(
 
         val sourcesToMerge = mutableListOf<MediaSource>()
 
-        when {
-            selectedQuality != null && selectedQuality.isVideoOnly && !activeAudioUrl.isNullOrEmpty() -> {
-                val videoSource = createAdaptiveOrProgressiveSource(
-                    dataSourceFactory = dataSourceFactory,
-                    streamUrl = selectedQuality.videoUrl,
-                    dashManifestXml = selectedQuality.dashManifestXml,
-                    mediaMetadata = mediaMetadata
-                )
-                val audioSource = createAdaptiveOrProgressiveSource(
-                    dataSourceFactory = dataSourceFactory,
-                    streamUrl = activeAudioUrl,
-                    dashManifestXml = activeAudioTrack?.dashManifestXml,
-                    mediaMetadata = mediaMetadata
-                )
-                sourcesToMerge.add(videoSource)
-                sourcesToMerge.add(audioSource)
-            }
-            selectedQuality != null -> {
-                val videoSource = createAdaptiveOrProgressiveSource(
-                    dataSourceFactory = dataSourceFactory,
-                    streamUrl = selectedQuality.videoUrl,
-                    dashManifestXml = selectedQuality.dashManifestXml,
-                    mediaMetadata = mediaMetadata
-                )
-                sourcesToMerge.add(videoSource)
-            }
-            !video.hlsUrl.isNullOrEmpty() -> {
+        if (video.isLiveStream) {
+            // Live streams play via live HLS (.m3u8) primarily, with automatic fallback to live DASH (.mpd)
+            val preferDashNow = (liveSourceAttempt > 0 && !video.dashUrl.isNullOrEmpty()) ||
+                (video.hlsUrl.isNullOrEmpty() && !video.dashUrl.isNullOrEmpty())
+
+            if (preferDashNow && !video.dashUrl.isNullOrEmpty()) {
+                val dashItem = MediaItem.Builder()
+                    .setUri(video.dashUrl)
+                    .setMediaMetadata(mediaMetadata)
+                    .build()
+                val dashSource = DashMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(dashItem)
+                sourcesToMerge.add(dashSource)
+            } else if (!video.hlsUrl.isNullOrEmpty()) {
                 val hlsItem = MediaItem.Builder()
                     .setUri(video.hlsUrl)
                     .setMediaMetadata(mediaMetadata)
                     .build()
                 val hlsSource = HlsMediaSource.Factory(dataSourceFactory)
+                    .setAllowChunklessPreparation(true)
                     .createMediaSource(hlsItem)
                 sourcesToMerge.add(hlsSource)
             }
-        }
+        } else {
+            when {
+                selectedQuality != null && selectedQuality.isVideoOnly && !activeAudioUrl.isNullOrEmpty() -> {
+                    val videoSource = createAdaptiveOrProgressiveSource(
+                        dataSourceFactory = dataSourceFactory,
+                        streamUrl = selectedQuality.videoUrl,
+                        dashManifestXml = selectedQuality.dashManifestXml,
+                        mediaMetadata = mediaMetadata
+                    )
+                    val audioSource = createAdaptiveOrProgressiveSource(
+                        dataSourceFactory = dataSourceFactory,
+                        streamUrl = activeAudioUrl,
+                        dashManifestXml = activeAudioTrack?.dashManifestXml,
+                        mediaMetadata = mediaMetadata
+                    )
+                    sourcesToMerge.add(videoSource)
+                    sourcesToMerge.add(audioSource)
+                }
+                selectedQuality != null -> {
+                    val videoSource = createAdaptiveOrProgressiveSource(
+                        dataSourceFactory = dataSourceFactory,
+                        streamUrl = selectedQuality.videoUrl,
+                        dashManifestXml = selectedQuality.dashManifestXml,
+                        mediaMetadata = mediaMetadata
+                    )
+                    sourcesToMerge.add(videoSource)
+                }
+                !video.hlsUrl.isNullOrEmpty() -> {
+                    val hlsItem = MediaItem.Builder()
+                        .setUri(video.hlsUrl)
+                        .setMediaMetadata(mediaMetadata)
+                        .build()
+                    val hlsSource = HlsMediaSource.Factory(dataSourceFactory)
+                        .setAllowChunklessPreparation(true)
+                        .createMediaSource(hlsItem)
+                    sourcesToMerge.add(hlsSource)
+                }
+                !video.dashUrl.isNullOrEmpty() -> {
+                    val dashItem = MediaItem.Builder()
+                        .setUri(video.dashUrl)
+                        .setMediaMetadata(mediaMetadata)
+                        .build()
+                    val dashSource = DashMediaSource.Factory(dataSourceFactory)
+                        .createMediaSource(dashItem)
+                    sourcesToMerge.add(dashSource)
+                }
+            }
 
-        // Attach selected caption track if enabled
-        if (selectedCaption != null && sourcesToMerge.isNotEmpty()) {
-            val subtitleConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(selectedCaption.url))
-                .setMimeType(selectedCaption.mimeType)
-                .setLanguage(selectedCaption.languageCode)
-                .setLabel(selectedCaption.label)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
-                .build()
+            // Attach selected VOD caption track if enabled (live streams use embedded manifest tracks)
+            if (selectedCaption != null && sourcesToMerge.isNotEmpty()) {
+                val subtitleConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(selectedCaption.url))
+                    .setMimeType(selectedCaption.mimeType)
+                    .setLanguage(selectedCaption.languageCode)
+                    .setLabel(selectedCaption.label)
+                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
+                    .build()
 
-            val subtitleSource = SingleSampleMediaSource.Factory(dataSourceFactory)
-                .setTreatLoadErrorsAsEndOfStream(true)
-                .createMediaSource(subtitleConfig, C.TIME_UNSET)
+                val subtitleSource = SingleSampleMediaSource.Factory(dataSourceFactory)
+                    .setTreatLoadErrorsAsEndOfStream(true)
+                    .createMediaSource(subtitleConfig, C.TIME_UNSET)
 
-            sourcesToMerge.add(subtitleSource)
+                sourcesToMerge.add(subtitleSource)
+            }
         }
 
         val finalMediaSource = when {
@@ -462,21 +580,36 @@ fun VideoPlayerScreen(
         }
 
         if (finalMediaSource != null) {
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                .buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, selectedCaption == null)
-                .setPreferredTextLanguage(selectedCaption?.languageCode)
-                .build()
-
-            val resumePos = if (!isNewVideo && exoPlayer.currentPosition > 0L) {
-                exoPlayer.currentPosition
-            } else {
-                initialSeekPositionMs
+            val paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
+            if (isNewVideo) {
+                paramsBuilder
+                    .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             }
-            if (resumePos > 0L) {
-                exoPlayer.setMediaSource(finalMediaSource, resumePos)
-            } else {
+            if (!video.isLiveStream) {
+                paramsBuilder
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, selectedCaption == null)
+                    .setPreferredTextLanguage(selectedCaption?.languageCode)
+            } else if (isNewVideo) {
+                paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            }
+            exoPlayer.trackSelectionParameters = paramsBuilder.build()
+
+            if (video.isLiveStream) {
+                // Always start live broadcasts right at the live edge
                 exoPlayer.setMediaSource(finalMediaSource, /* resetPosition = */ true)
+            } else {
+                val resumePos = if (!isNewVideo && exoPlayer.currentPosition > 0L) {
+                    exoPlayer.currentPosition
+                } else {
+                    initialSeekPositionMs
+                }
+                if (resumePos > 0L) {
+                    exoPlayer.setMediaSource(finalMediaSource, resumePos)
+                } else {
+                    exoPlayer.setMediaSource(finalMediaSource, /* resetPosition = */ true)
+                }
             }
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
@@ -484,43 +617,198 @@ fun VideoPlayerScreen(
         }
     }
 
-    // Apply single-video loop toggle (Repeat One vs Repeat Off)
-    LaunchedEffect(exoPlayer, isLoopEnabled) {
-        exoPlayer.repeatMode = if (isLoopEnabled) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    // Apply single-video loop toggle (Repeat One vs Repeat Off; disabled on live streams)
+    LaunchedEffect(exoPlayer, isLoopEnabled, isLiveStreamActive) {
+        exoPlayer.repeatMode = if (isLoopEnabled && !isLiveStreamActive) {
+            Player.REPEAT_MODE_ONE
+        } else {
+            Player.REPEAT_MODE_OFF
+        }
     }
 
-    // Apply playback speed updates (including temporary Long-Press 2x Speed boost)
-    val effectivePlaybackSpeed = if (isHold2xSpeedActive) 2.0f else playbackSpeed
+    // Apply playback speed updates (including temporary Long-Press 2x Speed boost, clamped to <=1x at live edge)
+    val requestedPlaybackSpeed = if (isHold2xSpeedActive && (!isLiveStreamActive || !isAtLiveEdge)) {
+        2.0f
+    } else {
+        playbackSpeed
+    }
+    val effectivePlaybackSpeed = if (isLiveStreamActive && isAtLiveEdge && requestedPlaybackSpeed > 1.0f) {
+        1.0f
+    } else {
+        requestedPlaybackSpeed
+    }
     LaunchedEffect(effectivePlaybackSpeed) {
         exoPlayer.playbackParameters = PlaybackParameters(effectivePlaybackSpeed)
     }
 
-    // Listen to ExoPlayer events
-    DisposableEffect(exoPlayer, activePlaylist, activePlaylistIndex, isLoopEnabled) {
+    // Listen to ExoPlayer events (playback state, live tracks, DVR timeline, & error recovery)
+    DisposableEffect(exoPlayer, video.videoId, video.isLiveStream, activePlaylist, activePlaylistIndex, isLoopEnabled) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 onPlayerPlayingStateChanged(playing)
                 notificationManager.updateNotification()
-                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                currentPositionMs = pos
-                bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(pos)
-                if (!playing && pos > 0L) {
-                    onProgressUpdate(pos)
+                syncPlayerTiming()
+                if (!playing && !isLiveStreamActive && currentPositionMs > 0L) {
+                    onProgressUpdate(currentPositionMs)
                 }
             }
 
             override fun onPlaybackStateChanged(state: Int) {
                 playbackState = state
-                notificationManager.updateNotification()
-                if (exoPlayer.duration > 0) {
-                    durationMs = exoPlayer.duration
+                if (state == Player.STATE_READY) {
+                    playerErrorMessage = null
                 }
-                if (state == Player.STATE_ENDED && !isLoopEnabled && activePlaylist != null) {
+                notificationManager.updateNotification()
+                syncPlayerTiming()
+                if (state == Player.STATE_ENDED && !isLoopEnabled && !isLiveStreamActive && activePlaylist != null) {
                     if (activePlaylistIndex + 1 < activePlaylist.videos.size) {
                         onPlayNextInPlaylist(0L)
                     }
                 }
+            }
+
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                syncPlayerTiming()
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (!video.isLiveStream && video.qualities.isNotEmpty()) return
+
+                val parsedQualities = linkedMapOf<String, LiveQualityTrack>()
+                val parsedAudios = linkedMapOf<String, LiveAudioTrack>()
+                val parsedCaptions = linkedMapOf<String, LiveCaptionTrack>()
+                var currentSelectedVideoLabel: String? = null
+                var currentSelectedAudioId: String? = null
+                var currentSelectedCaptionId: String? = null
+
+                for (group in tracks.groups) {
+                    when (group.type) {
+                        C.TRACK_TYPE_VIDEO -> {
+                            for (i in 0 until group.length) {
+                                if (!group.isTrackSupported(i)) continue
+                                val fmt = group.getTrackFormat(i)
+                                val height = fmt.height
+                                if (height <= 0) continue
+                                val fps = fmt.frameRate.takeIf { it > 0f }?.roundToInt() ?: 30
+                                val label = if (fps >= 48) "${height}p${fps}" else "${height}p"
+                                val id = "${height}_${fps}"
+
+                                if (group.isTrackSelected(i)) {
+                                    currentSelectedVideoLabel = label
+                                }
+                                if (!parsedQualities.containsKey(label)) {
+                                    parsedQualities[label] = LiveQualityTrack(
+                                        id = id,
+                                        label = label,
+                                        height = height,
+                                        fps = fps,
+                                        group = group.mediaTrackGroup,
+                                        trackIndex = i
+                                    )
+                                }
+                            }
+                        }
+                        C.TRACK_TYPE_AUDIO -> {
+                            for (i in 0 until group.length) {
+                                if (!group.isTrackSupported(i)) continue
+                                val fmt = group.getTrackFormat(i)
+                                val langCode = fmt.language?.takeIf { it.isNotBlank() && it != "und" }
+                                val displayLabel = fmt.label?.takeIf { it.isNotBlank() }
+                                    ?: langCode?.let { code ->
+                                        java.util.Locale.forLanguageTag(code)
+                                            .getDisplayName(java.util.Locale.getDefault())
+                                            .replaceFirstChar { ch ->
+                                                if (ch.isLowerCase()) ch.titlecase(java.util.Locale.getDefault()) else ch.toString()
+                                            }
+                                            .takeIf { it.isNotBlank() }
+                                    }
+                                    ?: "Original Audio"
+                                val id = fmt.id ?: "${displayLabel}_$i"
+                                if (group.isTrackSelected(i)) {
+                                    currentSelectedAudioId = id
+                                }
+                                if (!parsedAudios.containsKey(displayLabel)) {
+                                    parsedAudios[displayLabel] = LiveAudioTrack(
+                                        id = id,
+                                        label = displayLabel,
+                                        group = group.mediaTrackGroup,
+                                        trackIndex = i
+                                    )
+                                }
+                            }
+                        }
+                        C.TRACK_TYPE_TEXT -> {
+                            for (i in 0 until group.length) {
+                                if (!group.isTrackSupported(i)) continue
+                                val fmt = group.getTrackFormat(i)
+                                val langCode = fmt.language?.takeIf { it.isNotBlank() && it != "und" } ?: "cc"
+                                val displayLabel = fmt.label?.takeIf { it.isNotBlank() }
+                                    ?: java.util.Locale.forLanguageTag(langCode)
+                                        .getDisplayName(java.util.Locale.getDefault())
+                                        .replaceFirstChar { ch ->
+                                            if (ch.isLowerCase()) ch.titlecase(java.util.Locale.getDefault()) else ch.toString()
+                                        }
+                                        .takeIf { it.isNotBlank() }
+                                    ?: "Live Captions"
+                                val id = fmt.id ?: "${langCode}_$i"
+                                if (group.isTrackSelected(i)) {
+                                    currentSelectedCaptionId = id
+                                }
+                                if (!parsedCaptions.containsKey(displayLabel)) {
+                                    parsedCaptions[displayLabel] = LiveCaptionTrack(
+                                        id = id,
+                                        label = displayLabel,
+                                        languageCode = langCode,
+                                        group = group.mediaTrackGroup,
+                                        trackIndex = i
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                liveQualityTracks = parsedQualities.values.sortedWith(
+                    compareByDescending<LiveQualityTrack> { it.height }
+                        .thenByDescending { it.fps }
+                )
+                if (currentSelectedVideoLabel != null) {
+                    activeAutoVideoLabel = currentSelectedVideoLabel
+                }
+                liveAudioTracks = parsedAudios.values.toList()
+                if (selectedLiveAudioId == null && currentSelectedAudioId != null) {
+                    selectedLiveAudioId = currentSelectedAudioId
+                }
+                liveCaptionTracks = parsedCaptions.values.toList()
+                if (currentSelectedCaptionId != null) {
+                    selectedLiveCaptionId = currentSelectedCaptionId
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                // 1. Live stream fell behind the DVR window -> jump straight back to live edge
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    exoPlayer.seekToDefaultPosition()
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                    return
+                }
+
+                // 2. For live streams, automatically retry with fallback manifest (HLS <-> DASH)
+                if (video.isLiveStream &&
+                    liveSourceAttempt == 0 &&
+                    !video.hlsUrl.isNullOrEmpty() &&
+                    !video.dashUrl.isNullOrEmpty()
+                ) {
+                    liveSourceAttempt = 1
+                    return
+                }
+
+                // 3. Show clear error + Retry overlay instead of silently freezing
+                playerErrorMessage = error.cause?.localizedMessage
+                    ?: error.localizedMessage
+                    ?: "Playback error. Tap Retry to reconnect."
             }
         }
         exoPlayer.addListener(listener)
@@ -548,17 +836,21 @@ fun VideoPlayerScreen(
             val isAppForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             if (!isAppForeground && !backgroundPlayEnabled) {
                 exoPlayer.pause()
-                onProgressUpdate(exoPlayer.currentPosition)
+                if (!isLiveStreamActive) {
+                    onProgressUpdate(exoPlayer.currentPosition)
+                }
                 notificationManager.updateNotification()
             }
         }
     }
 
     // Handle background audio & Picture-in-Picture (PiP) when app goes to background
-    DisposableEffect(lifecycleOwner, backgroundPlayEnabled, isInPipMode) {
+    DisposableEffect(lifecycleOwner, backgroundPlayEnabled, isInPipMode, isLiveStreamActive) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                onProgressUpdate(exoPlayer.currentPosition)
+                if (!isLiveStreamActive) {
+                    onProgressUpdate(exoPlayer.currentPosition)
+                }
                 val inPipNow = isInPipMode || (activity?.isInPictureInPictureMode == true)
                 if (!inPipNow && !backgroundPlayEnabled) {
                     exoPlayer.pause()
@@ -576,24 +868,17 @@ fun VideoPlayerScreen(
     // When controls auto-hide during playback, zero UI state mutations / recompositions occur.
     LaunchedEffect(exoPlayer, isPlaying, controlsVisible, isScrubbing) {
         if (controlsVisible || isScrubbing) {
-            currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-            bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(currentPositionMs)
-            if (exoPlayer.duration > 0) {
-                durationMs = exoPlayer.duration
-            }
+            syncPlayerTiming()
         }
         while (isPlaying && (controlsVisible || isScrubbing)) {
             delay(1000L)
-            currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-            bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(currentPositionMs)
-            if (exoPlayer.duration > 0) {
-                durationMs = exoPlayer.duration
-            }
+            syncPlayerTiming()
         }
     }
 
     // Low-frequency Watch History persistence (every 15s while playing, avoiding frequent disk I/O)
-    LaunchedEffect(exoPlayer, isPlaying) {
+    LaunchedEffect(exoPlayer, isPlaying, isLiveStreamActive) {
+        if (isLiveStreamActive) return@LaunchedEffect
         while (isPlaying) {
             delay(15_000L)
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -647,31 +932,102 @@ fun VideoPlayerScreen(
                 isFullscreenLandscape = false
             }
             else -> {
-                onClosePlayer(exoPlayer.currentPosition)
+                onClosePlayer(if (isLiveStreamActive) 0L else exoPlayer.currentPosition)
             }
         }
     }
 
-    val currentAudioLabel = remember(selectedAudioTrack) {
-        when {
-            selectedAudioTrack == null -> "Original"
-            selectedAudioTrack.isOriginal -> "Original"
-            else -> selectedAudioTrack.label
-                .substringBefore("(")
-                .trim()
-                .ifEmpty { selectedAudioTrack.label }
+    val isUsingManifestTracks = video.isLiveStream || video.qualities.isEmpty()
+
+    val hasQualityOptions = if (isUsingManifestTracks) {
+        liveQualityTracks.isNotEmpty()
+    } else {
+        video.qualities.isNotEmpty()
+    }
+
+    val activeQualityLabel = remember(
+        isUsingManifestTracks,
+        liveQualityTracks,
+        selectedLiveQualityId,
+        activeAutoVideoLabel,
+        selectedQuality
+    ) {
+        if (isUsingManifestTracks) {
+            val picked = liveQualityTracks.firstOrNull { it.id == selectedLiveQualityId }
+            when {
+                picked != null -> picked.label
+                !activeAutoVideoLabel.isNullOrBlank() -> "Auto ($activeAutoVideoLabel)"
+                else -> "Auto"
+            }
+        } else {
+            selectedQuality?.label ?: "Auto"
         }
     }
 
-    val currentSpeedLabel = remember(playbackSpeed) {
-        if (playbackSpeed == 1.0f) "Normal" else "${playbackSpeed}x"
+    val compactQualityLabel = remember(
+        isUsingManifestTracks,
+        liveQualityTracks,
+        selectedLiveQualityId,
+        activeAutoVideoLabel,
+        selectedQuality
+    ) {
+        if (isUsingManifestTracks) {
+            liveQualityTracks.firstOrNull { it.id == selectedLiveQualityId }?.label
+                ?: activeAutoVideoLabel
+                ?: "Auto"
+        } else {
+            selectedQuality?.label ?: "Auto"
+        }
     }
 
-    val currentCaptionLabel = remember(selectedCaption, video.captions) {
-        when {
-            selectedCaption != null -> selectedCaption.label
-            video.captions.isEmpty() -> "Unavailable"
-            else -> "Off"
+    val hasAudioOptions = if (isUsingManifestTracks) {
+        liveAudioTracks.size > 1
+    } else {
+        video.audioTracks.isNotEmpty()
+    }
+
+    val currentAudioLabel = remember(isUsingManifestTracks, liveAudioTracks, selectedLiveAudioId, selectedAudioTrack) {
+        if (isUsingManifestTracks) {
+            liveAudioTracks.firstOrNull { it.id == selectedLiveAudioId }?.label ?: "Original"
+        } else {
+            when {
+                selectedAudioTrack == null -> "Original"
+                selectedAudioTrack.isOriginal -> "Original"
+                else -> selectedAudioTrack.label
+                    .substringBefore("(")
+                    .trim()
+                    .ifEmpty { selectedAudioTrack.label }
+            }
+        }
+    }
+
+    val currentSpeedLabel = remember(effectivePlaybackSpeed) {
+        if (effectivePlaybackSpeed == 1.0f) "Normal" else "${effectivePlaybackSpeed}x"
+    }
+
+    val activeLiveCaption = remember(liveCaptionTracks, selectedLiveCaptionId) {
+        liveCaptionTracks.firstOrNull { it.id == selectedLiveCaptionId }
+    }
+
+    val isAnyCaptionActive = if (video.isLiveStream) {
+        activeLiveCaption != null
+    } else {
+        selectedCaption != null
+    }
+
+    val currentCaptionLabel = remember(video.isLiveStream, activeLiveCaption, liveCaptionTracks, selectedCaption, video.captions) {
+        if (video.isLiveStream) {
+            when {
+                activeLiveCaption != null -> activeLiveCaption.label
+                liveCaptionTracks.isEmpty() -> "Unavailable"
+                else -> "Off"
+            }
+        } else {
+            when {
+                selectedCaption != null -> selectedCaption.label
+                video.captions.isEmpty() -> "Unavailable"
+                else -> "Off"
+            }
         }
     }
 
@@ -827,7 +1183,7 @@ fun VideoPlayerScreen(
                     }
                 }
                 // Single-tap (toggle controls), Double-tap (-10s / +10s seek), & Long-press (2x Speed while held)
-                .pointerInput(isControlsLocked, isInPipMode) {
+                .pointerInput(isControlsLocked, isInPipMode, isLiveStreamActive, isLiveSeekable, isAtLiveEdge) {
                     detectTapGestures(
                         onPress = {
                             try {
@@ -839,7 +1195,9 @@ fun VideoPlayerScreen(
                             }
                         },
                         onLongPress = {
-                            if (!isControlsLocked && !isInPipMode && exoPlayer.isPlaying) {
+                            if (!isControlsLocked && !isInPipMode && exoPlayer.isPlaying &&
+                                (!isLiveStreamActive || !isAtLiveEdge)
+                            ) {
                                 isHold2xSpeedActive = true
                             }
                         },
@@ -851,17 +1209,24 @@ fun VideoPlayerScreen(
                                 controlsVisible = true
                                 return@detectTapGestures
                             }
+                            val canSeekNow = !isLiveStreamActive || isLiveSeekable
                             val screenWidth = size.width
                             if (offset.x < screenWidth * 0.4f) {
+                                if (!canSeekNow) return@detectTapGestures
                                 val newPos = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
                                 exoPlayer.seekTo(newPos)
-                                currentPositionMs = newPos
+                                syncPlayerTiming()
                                 seekFeedbackSide = SeekSide.LEFT
                             } else if (offset.x > screenWidth * 0.6f) {
-                                val maxDur = exoPlayer.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-                                val newPos = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                                exoPlayer.seekTo(newPos)
-                                currentPositionMs = newPos
+                                if (!canSeekNow) return@detectTapGestures
+                                if (isLiveStreamActive && behindLiveMs <= 12_000L) {
+                                    exoPlayer.seekToDefaultPosition()
+                                } else {
+                                    val maxDur = exoPlayer.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: Long.MAX_VALUE
+                                    val newPos = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+                                    exoPlayer.seekTo(newPos)
+                                }
+                                syncPlayerTiming()
                                 seekFeedbackSide = SeekSide.RIGHT
                             } else {
                                 if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
@@ -881,6 +1246,7 @@ fun VideoPlayerScreen(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         useController = false
+                        useArtwork = video.isAudioOnlyLive
                         resizeMode = targetResizeMode
                         player = exoPlayer
                         subtitleView?.setApplyEmbeddedStyles(true)
@@ -893,6 +1259,7 @@ fun VideoPlayerScreen(
                 },
                 update = { view ->
                     view.player = exoPlayer
+                    view.useArtwork = video.isAudioOnlyLive
                     if (view.resizeMode != targetResizeMode) {
                         view.resizeMode = targetResizeMode
                     }
@@ -1087,7 +1454,7 @@ fun VideoPlayerScreen(
             }
 
             // Buffering Spinner (White ring like YouTube player)
-            if (playbackState == Player.STATE_BUFFERING) {
+            if (playbackState == Player.STATE_BUFFERING && playerErrorMessage == null) {
                 CircularProgressIndicator(
                     color = Color.White,
                     strokeWidth = 3.dp,
@@ -1095,6 +1462,57 @@ fun VideoPlayerScreen(
                         .size(if (isInPipMode) 28.dp else 48.dp)
                         .align(Alignment.Center)
                 )
+            }
+
+            // Playback Error & Retry Overlay (prevents silent freeze on stream errors)
+            if (playerErrorMessage != null && !isInPipMode) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color.Black.copy(alpha = 0.86f),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = YouTubeRed,
+                            modifier = Modifier.size(30.dp)
+                        )
+                        Text(
+                            text = if (video.isLiveStream) "Live stream connection interrupted" else "Unable to play stream",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White
+                        )
+                        Text(
+                            text = playerErrorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.72f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Button(
+                            onClick = {
+                                playerErrorMessage = null
+                                liveSourceAttempt = 0
+                                reloadTrigger++
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Retry")
+                        }
+                    }
+                }
             }
 
             // Toddler-Proof Kids Locked Screen Overlay (Hold 2s, Parent Math Challenge, or Single Tap)
@@ -1240,7 +1658,7 @@ fun VideoPlayerScreen(
                                     if (isFullscreenLandscape) {
                                         isFullscreenLandscape = false
                                     } else {
-                                        onClosePlayer(exoPlayer.currentPosition)
+                                        onClosePlayer(if (isLiveStreamActive) 0L else exoPlayer.currentPosition)
                                     }
                                 }
                             ) {
@@ -1290,7 +1708,9 @@ fun VideoPlayerScreen(
                             }
 
                             // Top-Right Action Icons (Original YouTube Layout: Audio, CC, Zoom/Fit in Fullscreen, Settings Gear)
-                            if (video.audioTracks.size > 1) {
+                            if ((!isUsingManifestTracks && video.audioTracks.size > 1) ||
+                                (isUsingManifestTracks && liveAudioTracks.size > 1)
+                            ) {
                                 IconButton(onClick = { showAudioSheet = true }) {
                                     Icon(
                                         imageVector = Icons.Rounded.GraphicEq,
@@ -1302,7 +1722,7 @@ fun VideoPlayerScreen(
                             }
 
                             // Closed Captions (CC) Icon Button with YouTube-style red underline when active
-                            val isCaptionActive = selectedCaption != null
+                            val isCaptionActive = isAnyCaptionActive
                             IconButton(onClick = { showCaptionSheet = true }) {
                                 Box(contentAlignment = Alignment.BottomCenter) {
                                     Icon(
@@ -1373,34 +1793,42 @@ fun VideoPlayerScreen(
                         }
 
                         // 2. CENTER CONTROLS: Translucent dark circles with crisp white icons (-10s, Play/Pause, +10s)
+                        val showSeekButtons = !isLiveStreamActive || isLiveSeekable
                         Row(
                             modifier = Modifier.align(Alignment.Center),
                             horizontalArrangement = Arrangement.spacedBy(if (isFullscreenLandscape) 48.dp else 36.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(
-                                onClick = {
-                                    val newPos = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                                    exoPlayer.seekTo(newPos)
-                                    currentPositionMs = newPos
-                                    seekFeedbackSide = SeekSide.LEFT
-                                },
-                                modifier = Modifier
-                                    .size(if (isFullscreenLandscape) 52.dp else 44.dp)
-                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Replay10,
-                                    contentDescription = "Rewind 10 seconds",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(if (isFullscreenLandscape) 30.dp else 26.dp)
-                                )
+                            if (showSeekButtons) {
+                                IconButton(
+                                    onClick = {
+                                        val newPos = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+                                        exoPlayer.seekTo(newPos)
+                                        syncPlayerTiming()
+                                        seekFeedbackSide = SeekSide.LEFT
+                                    },
+                                    modifier = Modifier
+                                        .size(if (isFullscreenLandscape) 52.dp else 44.dp)
+                                        .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Replay10,
+                                        contentDescription = "Rewind 10 seconds",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(if (isFullscreenLandscape) 30.dp else 26.dp)
+                                    )
+                                }
                             }
 
                             IconButton(
                                 onClick = {
                                     if (playbackState == Player.STATE_ENDED) {
-                                        exoPlayer.seekTo(0L)
+                                        if (isLiveStreamActive) {
+                                            exoPlayer.seekToDefaultPosition()
+                                            exoPlayer.prepare()
+                                        } else {
+                                            exoPlayer.seekTo(0L)
+                                        }
                                         exoPlayer.play()
                                     } else if (exoPlayer.isPlaying) {
                                         exoPlayer.pause()
@@ -1425,24 +1853,30 @@ fun VideoPlayerScreen(
                                 )
                             }
 
-                            IconButton(
-                                onClick = {
-                                    val maxDur = exoPlayer.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-                                    val newPos = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                                    exoPlayer.seekTo(newPos)
-                                    currentPositionMs = newPos
-                                    seekFeedbackSide = SeekSide.RIGHT
-                                },
-                                modifier = Modifier
-                                    .size(if (isFullscreenLandscape) 52.dp else 44.dp)
-                                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Forward10,
-                                    contentDescription = "Forward 10 seconds",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(if (isFullscreenLandscape) 30.dp else 26.dp)
-                                )
+                            if (showSeekButtons) {
+                                IconButton(
+                                    onClick = {
+                                        if (isLiveStreamActive && behindLiveMs <= 12_000L) {
+                                            exoPlayer.seekToDefaultPosition()
+                                        } else {
+                                            val maxDur = exoPlayer.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: Long.MAX_VALUE
+                                            val newPos = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+                                            exoPlayer.seekTo(newPos)
+                                        }
+                                        syncPlayerTiming()
+                                        seekFeedbackSide = SeekSide.RIGHT
+                                    },
+                                    modifier = Modifier
+                                        .size(if (isFullscreenLandscape) 52.dp else 44.dp)
+                                        .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Forward10,
+                                        contentDescription = "Forward 10 seconds",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(if (isFullscreenLandscape) 30.dp else 26.dp)
+                                    )
+                                }
                             }
                         }
 
@@ -1458,12 +1892,17 @@ fun VideoPlayerScreen(
                                 )
                         ) {
                             val safeDuration = durationMs.coerceAtLeast(1L)
-                            val sliderFraction = if (isScrubbing) {
-                                scrubPositionFraction
-                            } else {
-                                (currentPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                            val sliderFraction = when {
+                                isLiveStreamActive && !isLiveSeekable -> 1f
+                                isScrubbing -> scrubPositionFraction
+                                isLiveStreamActive && isAtLiveEdge -> 1f
+                                else -> (currentPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
                             }
-                            val bufferedFraction = (bufferedPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                            val bufferedFraction = if (isLiveStreamActive && !isLiveSeekable) {
+                                1f
+                            } else {
+                                (bufferedPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                            }
 
                             val displayCurrentSeconds = if (isScrubbing) {
                                 ((scrubPositionFraction * safeDuration) / 1000L).toLong()
@@ -1475,8 +1914,8 @@ fun VideoPlayerScreen(
                             val activeChapter = remember(video.chapters, displayCurrentSeconds) {
                                 video.chapters.lastOrNull { it.startTimeSeconds <= displayCurrentSeconds }
                             }
-                            val chapterFractions = remember(video.chapters, displayTotalSeconds) {
-                                if (displayTotalSeconds <= 0L || video.chapters.isEmpty()) {
+                            val chapterFractions = remember(video.chapters, displayTotalSeconds, isLiveStreamActive) {
+                                if (isLiveStreamActive || displayTotalSeconds <= 0L || video.chapters.isEmpty()) {
                                     emptyList()
                                 } else {
                                     video.chapters
@@ -1498,10 +1937,17 @@ fun VideoPlayerScreen(
                                     shape = RoundedCornerShape(16.dp),
                                     color = Color.Black.copy(alpha = 0.85f)
                                 ) {
-                                    val previewLabel = if (activeChapter != null) {
-                                        "${formatDurationSeconds(displayCurrentSeconds)}  •  ${activeChapter.title}"
-                                    } else {
-                                        formatDurationSeconds(displayCurrentSeconds)
+                                    val previewLabel = when {
+                                        isLiveStreamActive && scrubPositionFraction >= 0.98f -> "LIVE"
+                                        isLiveStreamActive -> {
+                                            val behindSec = ((1f - scrubPositionFraction) * safeDuration / 1000L)
+                                                .toLong()
+                                                .coerceAtLeast(1L)
+                                            "-${formatDurationSeconds(behindSec)}"
+                                        }
+                                        activeChapter != null ->
+                                            "${formatDurationSeconds(displayCurrentSeconds)}  •  ${activeChapter.title}"
+                                        else -> formatDurationSeconds(displayCurrentSeconds)
                                     }
                                     Text(
                                         text = previewLabel,
@@ -1514,59 +1960,99 @@ fun VideoPlayerScreen(
                                 }
                             }
 
-                            // Row 1: Timestamp (0:12 / 4:20 • Chapter >) on left + Quality badge & Fullscreen icon on right
+                            // Row 1: LIVE indicator or Timestamp (0:12 / 4:20 • Chapter >) on left + Quality badge & Fullscreen icon on right
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .weight(1f, fill = false)
-                                        .clickable(enabled = video.chapters.isNotEmpty()) {
-                                            showChaptersSheet = true
-                                        }
-                                ) {
-                                    Text(
-                                        text = buildAnnotatedString {
-                                            withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.SemiBold)) {
-                                                append(formatDurationSeconds(displayCurrentSeconds))
-                                            }
-                                            withStyle(SpanStyle(color = Color.White.copy(alpha = 0.7f))) {
-                                                append(" / ${formatDurationSeconds(displayTotalSeconds)}")
-                                            }
-                                            if (activeChapter != null) {
-                                                withStyle(SpanStyle(color = Color.White.copy(alpha = 0.9f), fontWeight = FontWeight.SemiBold)) {
-                                                    append("  •  ${activeChapter.title}")
-                                                }
+                                if (isLiveStreamActive) {
+                                    Surface(
+                                        onClick = {
+                                            if (!isAtLiveEdge) {
+                                                exoPlayer.seekToDefaultPosition()
+                                                exoPlayer.play()
+                                                syncPlayerTiming()
                                             }
                                         },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    if (activeChapter != null) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.ChevronRight,
-                                            contentDescription = "View chapters",
-                                            tint = Color.White.copy(alpha = 0.8f),
-                                            modifier = Modifier.size(16.dp)
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color.Black.copy(alpha = 0.45f)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .background(
+                                                        color = if (isAtLiveEdge) YouTubeRed else Color.White.copy(alpha = 0.55f),
+                                                        shape = CircleShape
+                                                    )
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = if (isAtLiveEdge) {
+                                                    "LIVE"
+                                                } else {
+                                                    "LIVE  ·  -${formatDurationSeconds((behindLiveMs / 1000L).coerceAtLeast(1L))}"
+                                                },
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                color = if (isAtLiveEdge) Color.White else Color.White.copy(alpha = 0.85f)
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .clickable(enabled = video.chapters.isNotEmpty()) {
+                                                showChaptersSheet = true
+                                            }
+                                    ) {
+                                        Text(
+                                            text = buildAnnotatedString {
+                                                withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.SemiBold)) {
+                                                    append(formatDurationSeconds(displayCurrentSeconds))
+                                                }
+                                                withStyle(SpanStyle(color = Color.White.copy(alpha = 0.7f))) {
+                                                    append(" / ${formatDurationSeconds(displayTotalSeconds)}")
+                                                }
+                                                if (activeChapter != null) {
+                                                    withStyle(SpanStyle(color = Color.White.copy(alpha = 0.9f), fontWeight = FontWeight.SemiBold)) {
+                                                        append("  •  ${activeChapter.title}")
+                                                    }
+                                                }
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
                                         )
+                                        if (activeChapter != null) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ChevronRight,
+                                                contentDescription = "View chapters",
+                                                tint = Color.White.copy(alpha = 0.8f),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                 }
 
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     // Subtle current resolution badge next to fullscreen icon
-                                    if (selectedQuality != null && !isFullscreenLandscape) {
+                                    if (hasQualityOptions && !isFullscreenLandscape) {
                                         Surface(
                                             onClick = { showQualitySheet = true },
                                             shape = RoundedCornerShape(6.dp),
                                             color = Color.Black.copy(alpha = 0.55f)
                                         ) {
                                             Text(
-                                                text = selectedQuality.label,
+                                                text = compactQualityLabel,
                                                 style = MaterialTheme.typography.labelSmall.copy(
                                                     fontWeight = FontWeight.Bold,
                                                     fontSize = 11.sp
@@ -1597,19 +2083,31 @@ fun VideoPlayerScreen(
                             }
 
                             // Row 2: Authentic YouTube Red Seekbar with Buffered Progress Track & Chapter Markers
+                            val seekbarEnabled = !isLiveStreamActive || isLiveSeekable
                             YouTubeSeekBar(
                                 value = sliderFraction,
                                 bufferedFraction = bufferedFraction,
                                 chapterFractions = chapterFractions,
                                 isScrubbing = isScrubbing,
+                                enabled = seekbarEnabled,
                                 onValueChange = { fraction ->
-                                    isScrubbing = true
-                                    scrubPositionFraction = fraction
+                                    if (seekbarEnabled) {
+                                        isScrubbing = true
+                                        scrubPositionFraction = fraction
+                                    }
                                 },
                                 onValueChangeFinished = {
-                                    val seekTarget = (scrubPositionFraction * safeDuration).toLong()
-                                    exoPlayer.seekTo(seekTarget)
-                                    currentPositionMs = seekTarget
+                                    if (seekbarEnabled) {
+                                        if (isLiveStreamActive && scrubPositionFraction >= 0.98f) {
+                                            exoPlayer.seekToDefaultPosition()
+                                            exoPlayer.play()
+                                        } else {
+                                            val seekTarget = (scrubPositionFraction * safeDuration).toLong()
+                                            exoPlayer.seekTo(seekTarget)
+                                            currentPositionMs = seekTarget
+                                        }
+                                        syncPlayerTiming()
+                                    }
                                     isScrubbing = false
                                 }
                             )
@@ -1628,14 +2126,14 @@ fun VideoPlayerScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        if (video.qualities.isNotEmpty()) {
+                                        if (hasQualityOptions) {
                                             FullscreenQuickPill(
                                                 icon = Icons.Rounded.HighQuality,
-                                                label = selectedQuality?.label ?: "Auto",
+                                                label = compactQualityLabel,
                                                 onClick = { showQualitySheet = true }
                                             )
                                         }
-                                        if (video.audioTracks.isNotEmpty()) {
+                                        if (hasAudioOptions) {
                                             FullscreenQuickPill(
                                                 icon = Icons.Rounded.GraphicEq,
                                                 label = "Audio: $currentAudioLabel",
@@ -1648,13 +2146,17 @@ fun VideoPlayerScreen(
                                             onClick = { showSpeedSheet = true }
                                         )
                                         FullscreenQuickPill(
-                                            icon = if (selectedCaption != null) {
+                                            icon = if (isAnyCaptionActive) {
                                                 Icons.Rounded.ClosedCaption
                                             } else {
                                                 Icons.Rounded.ClosedCaptionDisabled
                                             },
-                                            label = selectedCaption?.languageCode?.uppercase() ?: "CC",
-                                            isActive = selectedCaption != null,
+                                            label = if (video.isLiveStream) {
+                                                activeLiveCaption?.languageCode?.uppercase() ?: "CC"
+                                            } else {
+                                                selectedCaption?.languageCode?.uppercase() ?: "CC"
+                                            },
+                                            isActive = isAnyCaptionActive,
                                             onClick = { showCaptionSheet = true }
                                         )
                                         if (video.chapters.isNotEmpty()) {
@@ -1672,12 +2174,14 @@ fun VideoPlayerScreen(
                                                 onClick = { showPlaylistSheet = true }
                                             )
                                         }
-                                        FullscreenQuickPill(
-                                            icon = if (isLoopEnabled) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                                            label = if (isLoopEnabled) "Loop: On" else "Loop",
-                                            isActive = isLoopEnabled,
-                                            onClick = { isLoopEnabled = !isLoopEnabled }
-                                        )
+                                        if (!isLiveStreamActive) {
+                                            FullscreenQuickPill(
+                                                icon = if (isLoopEnabled) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                                                label = if (isLoopEnabled) "Loop: On" else "Loop",
+                                                isActive = isLoopEnabled,
+                                                onClick = { isLoopEnabled = !isLoopEnabled }
+                                            )
+                                        }
                                     }
 
                                     Spacer(modifier = Modifier.width(12.dp))
@@ -1735,17 +2239,27 @@ fun VideoPlayerScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Subtitle metadata line (Resolution · Audio · Ad-free)
+                // Subtitle metadata line (LIVE · Resolution · Audio · Ad-free)
                 Text(
                     text = buildString {
-                        append(selectedQuality?.label ?: "Auto")
-                        append("  ·  Audio: ")
-                        append(currentAudioLabel)
-                        if (selectedCaption != null) {
-                            append("  ·  CC: ")
-                            append(selectedCaption.languageCode.uppercase())
+                        if (isLiveStreamActive) {
+                            append("● LIVE  ·  ")
                         }
-                        if (isLoopEnabled) {
+                        append(activeQualityLabel)
+                        if (hasAudioOptions) {
+                            append("  ·  Audio: ")
+                            append(currentAudioLabel)
+                        }
+                        if (isAnyCaptionActive) {
+                            val ccCode = if (video.isLiveStream) {
+                                activeLiveCaption?.languageCode?.uppercase().orEmpty()
+                            } else {
+                                selectedCaption?.languageCode?.uppercase().orEmpty()
+                            }
+                            append("  ·  CC")
+                            if (ccCode.isNotBlank()) append(": $ccCode")
+                        }
+                        if (isLoopEnabled && !isLiveStreamActive) {
                             append("  ·  Looping")
                         }
                         if (backgroundPlayEnabled) {
@@ -1899,15 +2413,15 @@ fun VideoPlayerScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (video.qualities.isNotEmpty()) {
+                    if (hasQualityOptions) {
                         YouTubeActionChip(
                             icon = Icons.Rounded.HighQuality,
-                            label = selectedQuality?.label ?: "Quality",
+                            label = compactQualityLabel,
                             onClick = { showQualitySheet = true }
                         )
                     }
 
-                    if (video.audioTracks.isNotEmpty()) {
+                    if (hasAudioOptions) {
                         YouTubeActionChip(
                             icon = Icons.Rounded.GraphicEq,
                             label = "Audio: $currentAudioLabel",
@@ -1916,17 +2430,22 @@ fun VideoPlayerScreen(
                     }
 
                     YouTubeActionChip(
-                        icon = if (selectedCaption != null) {
+                        icon = if (isAnyCaptionActive) {
                             Icons.Rounded.ClosedCaption
                         } else {
                             Icons.Rounded.ClosedCaptionDisabled
                         },
-                        label = if (selectedCaption != null) {
-                            "CC: ${selectedCaption.languageCode.uppercase()}"
+                        label = if (isAnyCaptionActive) {
+                            val code = if (video.isLiveStream) {
+                                activeLiveCaption?.languageCode?.uppercase()
+                            } else {
+                                selectedCaption?.languageCode?.uppercase()
+                            }
+                            if (!code.isNullOrBlank()) "CC: $code" else "CC: On"
                         } else {
                             "Captions"
                         },
-                        isHighlighted = selectedCaption != null,
+                        isHighlighted = isAnyCaptionActive,
                         onClick = { showCaptionSheet = true }
                     )
 
@@ -1947,12 +2466,14 @@ fun VideoPlayerScreen(
                         )
                     }
 
-                    YouTubeActionChip(
-                        icon = if (isLoopEnabled) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                        label = if (isLoopEnabled) "Loop: On" else "Loop",
-                        isHighlighted = isLoopEnabled,
-                        onClick = { isLoopEnabled = !isLoopEnabled }
-                    )
+                    if (!isLiveStreamActive) {
+                        YouTubeActionChip(
+                            icon = if (isLoopEnabled) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                            label = if (isLoopEnabled) "Loop: On" else "Loop",
+                            isHighlighted = isLoopEnabled,
+                            onClick = { isLoopEnabled = !isLoopEnabled }
+                        )
+                    }
 
                     YouTubeActionChip(
                         icon = Icons.Rounded.Speed,
@@ -2025,9 +2546,15 @@ fun VideoPlayerScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val statsHeadline = remember(video.viewCount, video.uploadDate, video.likeCount) {
+                            val statsHeadline = remember(video.isLiveStream, video.viewCount, video.uploadDate, video.likeCount) {
                                 buildList {
-                                    if (video.viewCount >= 0L) {
+                                    if (video.isLiveStream) {
+                                        if (video.viewCount > 0L) {
+                                            add("${formatCompactCount(video.viewCount)} watching")
+                                        } else {
+                                            add("Live broadcast")
+                                        }
+                                    } else if (video.viewCount >= 0L) {
                                         add("${formatCompactCount(video.viewCount)} views")
                                     }
                                     if (video.uploadDate.isNotBlank()) {
@@ -2127,11 +2654,11 @@ fun VideoPlayerScreen(
                     .padding(bottom = 24.dp)
             ) {
                 // 1. Quality
-                if (video.qualities.isNotEmpty()) {
+                if (hasQualityOptions) {
                     YouTubeSettingsRow(
                         icon = Icons.Rounded.HighQuality,
                         title = "Quality",
-                        valueText = selectedQuality?.label ?: "Auto",
+                        valueText = activeQualityLabel,
                         onClick = {
                             showSettingsSheet = false
                             showQualitySheet = true
@@ -2152,7 +2679,7 @@ fun VideoPlayerScreen(
 
                 // 3. Captions
                 YouTubeSettingsRow(
-                    icon = if (selectedCaption != null) {
+                    icon = if (isAnyCaptionActive) {
                         Icons.Rounded.ClosedCaption
                     } else {
                         Icons.Rounded.ClosedCaptionDisabled
@@ -2166,7 +2693,7 @@ fun VideoPlayerScreen(
                 )
 
                 // 4. Audio track
-                if (video.audioTracks.isNotEmpty()) {
+                if (hasAudioOptions) {
                     YouTubeSettingsRow(
                         icon = Icons.Rounded.GraphicEq,
                         title = "Audio track",
@@ -2209,41 +2736,43 @@ fun VideoPlayerScreen(
                     modifier = Modifier.padding(vertical = 4.dp)
                 )
 
-                // 6. Loop video (Single-video Repeat toggle)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            isLoopEnabled = !isLoopEnabled
-                        }
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = if (isLoopEnabled) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Loop video",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = Color.White
+                // 6. Loop video (Single-video Repeat toggle; hidden on live broadcasts)
+                if (!isLiveStreamActive) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                isLoopEnabled = !isLoopEnabled
+                            }
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isLoopEnabled) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
                         )
-                        Text(
-                            text = if (isLoopEnabled) "Repeating current video continuously" else "Off (Play once)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.65f)
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Loop video",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = Color.White
+                            )
+                            Text(
+                                text = if (isLoopEnabled) "Repeating current video continuously" else "Off (Play once)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.65f)
+                            )
+                        }
+                        Switch(
+                            checked = isLoopEnabled,
+                            onCheckedChange = { checked ->
+                                isLoopEnabled = checked
+                            }
                         )
                     }
-                    Switch(
-                        checked = isLoopEnabled,
-                        onCheckedChange = { checked ->
-                            isLoopEnabled = checked
-                        }
-                    )
                 }
 
                 // 7. Background audio play toggle
@@ -2446,40 +2975,17 @@ fun VideoPlayerScreen(
                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
                 )
 
-                val isOffSelected = selectedCaption == null
-                ListItem(
-                    headlineContent = {
-                        Text(
-                            text = if (video.captions.isEmpty()) "Off (No captions available for this video)" else "Off",
-                            fontWeight = if (isOffSelected) FontWeight.Bold else FontWeight.Normal
-                        )
-                    },
-                    trailingContent = {
-                        if (isOffSelected) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = "Selected",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    },
-                    modifier = Modifier.clickable {
-                        onSelectCaption(null, exoPlayer.currentPosition)
-                        showCaptionSheet = false
-                    }
-                )
-
-                video.captions.forEach { caption ->
-                    val isSelected = caption.id == selectedCaption?.id
+                if (video.isLiveStream) {
+                    val isOffSelected = selectedLiveCaptionId == null
                     ListItem(
                         headlineContent = {
                             Text(
-                                text = caption.label,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                text = if (liveCaptionTracks.isEmpty()) "Off (No live captions available)" else "Off",
+                                fontWeight = if (isOffSelected) FontWeight.Bold else FontWeight.Normal
                             )
                         },
                         trailingContent = {
-                            if (isSelected) {
+                            if (isOffSelected) {
                                 Icon(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = "Selected",
@@ -2488,16 +2994,99 @@ fun VideoPlayerScreen(
                             }
                         },
                         modifier = Modifier.clickable {
-                            onSelectCaption(caption, exoPlayer.currentPosition)
+                            selectedLiveCaptionId = null
+                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                .buildUpon()
+                                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                .build()
                             showCaptionSheet = false
                         }
                     )
+
+                    liveCaptionTracks.forEach { caption ->
+                        val isSelected = caption.id == selectedLiveCaptionId
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    text = caption.label,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            trailingContent = {
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            },
+                            modifier = Modifier.clickable {
+                                selectedLiveCaptionId = caption.id
+                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                    .buildUpon()
+                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                    .setOverrideForType(TrackSelectionOverride(caption.group, caption.trackIndex))
+                                    .build()
+                                showCaptionSheet = false
+                            }
+                        )
+                    }
+                } else {
+                    val isOffSelected = selectedCaption == null
+                    ListItem(
+                        headlineContent = {
+                            Text(
+                                text = if (video.captions.isEmpty()) "Off (No captions available for this video)" else "Off",
+                                fontWeight = if (isOffSelected) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        trailingContent = {
+                            if (isOffSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        },
+                        modifier = Modifier.clickable {
+                            onSelectCaption(null, exoPlayer.currentPosition)
+                            showCaptionSheet = false
+                        }
+                    )
+
+                    video.captions.forEach { caption ->
+                        val isSelected = caption.id == selectedCaption?.id
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    text = caption.label,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            trailingContent = {
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            },
+                            modifier = Modifier.clickable {
+                                onSelectCaption(caption, exoPlayer.currentPosition)
+                                showCaptionSheet = false
+                            }
+                        )
+                    }
                 }
             }
         }
     }
 
-    // 2. Audio Track Switch Bottom Sheet (Original / Dubbed / Translated)
+    // 2. Audio Track Switch Bottom Sheet (Original / Dubbed / Translated & Live Manifest Audio Tracks)
     if (showAudioSheet) {
         ModalBottomSheet(
             onDismissRequest = { showAudioSheet = false }
@@ -2521,38 +3110,69 @@ fun VideoPlayerScreen(
                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
                 )
 
-                video.audioTracks.forEach { track ->
-                    val isSelected = track.id == selectedAudioTrack?.id
-                    ListItem(
-                        headlineContent = {
-                            Text(
-                                text = track.label,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                            )
-                        },
-                        supportingContent = if (track.isOriginal) {
-                            { Text("Default original track") }
-                        } else null,
-                        trailingContent = {
-                            if (isSelected) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Check,
-                                    contentDescription = "Selected",
-                                    tint = MaterialTheme.colorScheme.primary
+                if (isUsingManifestTracks) {
+                    liveAudioTracks.forEach { track ->
+                        val isSelected = track.id == selectedLiveAudioId
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    text = track.label,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                                 )
+                            },
+                            trailingContent = {
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            },
+                            modifier = Modifier.clickable {
+                                selectedLiveAudioId = track.id
+                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                    .buildUpon()
+                                    .setOverrideForType(TrackSelectionOverride(track.group, track.trackIndex))
+                                    .build()
+                                showAudioSheet = false
                             }
-                        },
-                        modifier = Modifier.clickable {
-                            onSelectAudioTrack(track, exoPlayer.currentPosition)
-                            showAudioSheet = false
-                        }
-                    )
+                        )
+                    }
+                } else {
+                    video.audioTracks.forEach { track ->
+                        val isSelected = track.id == selectedAudioTrack?.id
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    text = track.label,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            supportingContent = if (track.isOriginal) {
+                                { Text("Default original track") }
+                            } else null,
+                            trailingContent = {
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            },
+                            modifier = Modifier.clickable {
+                                onSelectAudioTrack(track, exoPlayer.currentPosition)
+                                showAudioSheet = false
+                            }
+                        )
+                    }
                 }
             }
         }
     }
 
-    // 3. Quality Selection Bottom Sheet
+    // 3. Quality Selection Bottom Sheet (VOD Adaptive Qualities & Live HLS/DASH Manifest Qualities)
     if (showQualitySheet) {
         ModalBottomSheet(
             onDismissRequest = { showQualitySheet = false }
@@ -2569,17 +3189,23 @@ fun VideoPlayerScreen(
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
                 )
-                video.qualities.forEach { option ->
-                    val isSelected = option.label == selectedQuality?.label
+
+                if (isUsingManifestTracks) {
+                    val isAutoSelected = selectedLiveQualityId == null
                     ListItem(
                         headlineContent = {
                             Text(
-                                text = option.label,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                text = if (!activeAutoVideoLabel.isNullOrBlank() && isAutoSelected) {
+                                    "Auto ($activeAutoVideoLabel)"
+                                } else {
+                                    "Auto (Recommended)"
+                                },
+                                fontWeight = if (isAutoSelected) FontWeight.Bold else FontWeight.Normal
                             )
                         },
+                        supportingContent = { Text("Adapts smoothly to your connection") },
                         trailingContent = {
-                            if (isSelected) {
+                            if (isAutoSelected) {
                                 Icon(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = "Selected",
@@ -2587,14 +3213,72 @@ fun VideoPlayerScreen(
                                 )
                             }
                         },
-                        modifier = Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            onSelectQuality(option, exoPlayer.currentPosition)
+                        modifier = Modifier.clickable {
+                            selectedLiveQualityId = null
+                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                .buildUpon()
+                                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                                .build()
                             showQualitySheet = false
                         }
                     )
+
+                    liveQualityTracks.forEach { option ->
+                        val isSelected = option.id == selectedLiveQualityId
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    text = option.label,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            trailingContent = {
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            },
+                            modifier = Modifier.clickable {
+                                selectedLiveQualityId = option.id
+                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                    .buildUpon()
+                                    .setOverrideForType(TrackSelectionOverride(option.group, option.trackIndex))
+                                    .build()
+                                showQualitySheet = false
+                            }
+                        )
+                    }
+                } else {
+                    video.qualities.forEach { option ->
+                        val isSelected = option.label == selectedQuality?.label
+                        ListItem(
+                            headlineContent = {
+                                Text(
+                                    text = option.label,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            trailingContent = {
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            },
+                            modifier = Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                onSelectQuality(option, exoPlayer.currentPosition)
+                                showQualitySheet = false
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -2854,22 +3538,28 @@ private fun YouTubeSeekBar(
     bufferedFraction: Float,
     chapterFractions: List<Float> = emptyList(),
     isScrubbing: Boolean,
+    enabled: Boolean = true,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit
 ) {
     Slider(
         value = value,
+        enabled = enabled,
         onValueChange = onValueChange,
         onValueChangeFinished = onValueChangeFinished,
         modifier = Modifier
             .fillMaxWidth()
             .height(26.dp),
         thumb = {
-            Box(
-                modifier = Modifier
-                    .size(if (isScrubbing) 18.dp else 12.dp)
-                    .background(YouTubeRed, CircleShape)
-            )
+            if (enabled) {
+                Box(
+                    modifier = Modifier
+                        .size(if (isScrubbing) 18.dp else 12.dp)
+                        .background(YouTubeRed, CircleShape)
+                )
+            } else {
+                Spacer(modifier = Modifier.size(0.dp))
+            }
         },
         track = {
             Canvas(
