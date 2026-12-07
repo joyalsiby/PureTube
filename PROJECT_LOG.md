@@ -4,6 +4,21 @@ This document tracks everything built, configured, and improved in the **PureTub
 
 ---
 
+## v0.3.014 — YouTube Live Stream Support (HLS/DASH, Live Edge, DVR & Track Switching)
+
+1. **YouTube Live Broadcast Extraction & Anti-Throttle Bypass for Manifests ([`YoutubeStreamExtractor.kt`](app/src/main/java/com/puretube/player/extractor/YoutubeStreamExtractor.kt), [`YoutubeHttpDataSource.kt`](app/src/main/java/com/puretube/player/extractor/YoutubeHttpDataSource.kt)):**
+   - Detected live broadcasts (`StreamType.LIVE_STREAM` / `AUDIO_LIVE_STREAM`) and routed them strictly through their live HLS (`.m3u8`) and DASH (`.mpd`) manifests instead of unplayable raw adaptive stream URLs.
+   - Scoped `&range=` anti-throttling and RAM prefix preloading strictly to query-based VOD `/videoplayback?...` streams so `manifest.googlevideo.com` playlists and path-encoded/sequence-addressed live segments stream cleanly over HTTP/2, with full VisionOS, iOS, and Android client User-Agent matching (including path-encoded `/c/<CLIENT>/` URLs).
+   - Also enabled inline DASH manifest playback (`!stream.isUrl && deliveryMethod == DeliveryMethod.DASH`) for post-live DVR and OTF streams.
+
+2. **Live Player Engine, Automatic HLS ↔ DASH Fallback & Live Controls UI ([`VideoPlayerScreen.kt`](app/src/main/java/com/puretube/player/ui/player/VideoPlayerScreen.kt), [`MainViewModel.kt`](app/src/main/java/com/puretube/player/ui/MainViewModel.kt), [`MediaPlaybackNotificationManager.kt`](app/src/main/java/com/puretube/player/ui/player/MediaPlaybackNotificationManager.kt)):**
+   - Plays live broadcasts directly at the **live edge** via `HlsMediaSource` with automatic fallback to `DashMediaSource` on error, automatic `ERROR_CODE_BEHIND_LIVE_WINDOW` recovery, and a visible **Retry** overlay instead of freezing on a static thumbnail at `00:00`.
+   - Added seamless live manifest track switching via ExoPlayer `TrackSelectionOverride` for **Video Quality** (`Auto` + all live resolutions), **Audio tracks**, and embedded **Live Captions**.
+   - Added a YouTube-style clickable **`● LIVE`** badge (red dot at live edge; gray dot + `-MM:SS` behind live when DVR-rewound, tap to jump back to live), DVR seekbar support (or non-scrubbable live bar when DVR is disabled), concurrent viewer count (`watching`), live-safe `1x` speed clamping, and `LIVE · Channel` media notifications.
+   - Bumped version to **`v0.3.014`** (`versionCode = 17`, `versionName = "0.3.014"`).
+
+---
+
 ## v0.3.013 — Android Adaptive Launcher Icon Safe-Zone Fix
 
 1. **Android Adaptive & Monochrome Launcher Icon Safe-Zone Alignment ([`ic_launcher_foreground.xml`](app/src/main/res/drawable/ic_launcher_foreground.xml), [`ic_launcher_monochrome.xml`](app/src/main/res/drawable/ic_launcher_monochrome.xml)):**

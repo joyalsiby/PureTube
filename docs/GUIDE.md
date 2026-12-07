@@ -41,7 +41,7 @@ Everything about PureTube in one place: features, settings, installation, archit
 | Feature | What it does |
 | :--- | :--- |
 | **Link-only watch flow** | The [Watch screen](../app/src/main/java/com/puretube/player/ui/screens/WatchHomeScreen.kt) is just the logo, one URL bar, a *Paste from clipboard* chip, and a **Watch** button. No feed, no search, no Shorts. |
-| **Share target & default link handler** | Share any YouTube watch, Shorts, `youtu.be`, or playlist link to PureTube (`Share → PureTube`), or set PureTube as Android's default handler for YouTube links ([`MainActivity.kt`](../app/src/main/java/com/puretube/player/MainActivity.kt)). |
+| **Share target & default link handler** | Share any YouTube watch, live (`youtube.com/live/…`), Shorts, `youtu.be`, or playlist link to PureTube (`Share → PureTube`), or set PureTube as Android's default handler for YouTube links ([`MainActivity.kt`](../app/src/main/java/com/puretube/player/MainActivity.kt)). |
 | **Start with Kids Screen Lock** | Playback opens with touch controls locked, so toddlers can't pause, scrub, or exit by accident. |
 | **Toddler-proof unlock** | Choose how the lock is released: **Hold 2s** (default, with a progress bar), a **Parent Math Challenge** (`a × b = ?`), or a classic **Single Tap**. |
 | **Auto-fullscreen** | Open videos straight into landscape fullscreen. |
@@ -52,6 +52,7 @@ Everything about PureTube in one place: features, settings, installation, archit
 Built on **AndroidX Media3 (ExoPlayer)** with a YouTube-style Material 3 UI ([`VideoPlayerScreen.kt`](../app/src/main/java/com/puretube/player/ui/player/VideoPlayerScreen.kt)).
 
 - **Up to 4K / 60fps adaptive playback.** High-bitrate video and audio streams are merged through in-memory DASH manifests.
+- **YouTube Live streams.** Plays live broadcasts right at the live edge via HLS with automatic DASH fallback, a clickable **`● LIVE`** badge (tap when rewound to jump straight back to live), DVR rewind seekbar when available, seamless **Auto / manual quality**, audio, and embedded caption switching, and automatic behind-live-window recovery.
 - **Multi-audio track switcher.** Always starts on the **Original** language track, never a random AI dub. You can switch to dubbed or descriptive tracks at any resolution.
 - **Closed captions (`CC`).** Supports manual and auto-generated subtitles (`WebVTT` / `TTML`).
 - **Chapters & clickable timestamps.** Chapter markers sit on the red seekbar, the active chapter title shows while you scrub, a chapters bottom sheet lets you jump around, and every `01:23` in the description is a tap-to-seek link.

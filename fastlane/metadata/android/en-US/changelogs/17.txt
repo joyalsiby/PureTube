@@ -1,0 +1,2 @@
+- Added YouTube Live stream playback (HLS with automatic DASH fallback, live-edge start, clickable LIVE badge, DVR rewind seekbar, seamless Auto/manual quality, audio & caption switching, and behind-live-window recovery).
+- Added inline DASH manifest support for post-live DVR streams and fixed live manifest/segment HTTP handling.

@@ -83,7 +83,7 @@ Start videos with the screen locked. It unlocks with a 2-second hold or a parent
 <td width="50%" valign="top">
 
 #### 🎬 A Real Player
-Up to 4K / 60fps, **Original** audio by default, captions, chapters, clickable timestamps, loop, and playlists.
+Up to 4K / 60fps, **YouTube Live streams** (with DVR & live quality switching), **Original** audio by default, captions, chapters, clickable timestamps, loop, and playlists.
 
 </td>
 </tr>

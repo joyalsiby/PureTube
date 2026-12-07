@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -90,6 +92,23 @@ data class VersionReleaseNote(
 object AppReleaseNotes {
 
     val allReleases: List<VersionReleaseNote> = listOf(
+        VersionReleaseNote(
+            versionName = "0.3.014",
+            title = "YouTube Live Stream Support (HLS/DASH, DVR & Live Edge)",
+            summary = "Full ad-free support for YouTube Live broadcasts with instant live-edge playback, DVR rewind, seamless live quality/audio/caption switching, and automatic HLS/DASH recovery.",
+            highlights = listOf(
+                ReleaseHighlightItem(
+                    icon = Icons.Rounded.LiveTv,
+                    title = "YouTube Live Stream Playback (HLS & DASH)",
+                    description = "Paste or share any YouTube Live link (youtube.com/live/..., watch?v=..., or youtu.be/...) to watch broadcasts ad-free via live HLS with automatic DASH fallback and live-edge recovery."
+                ),
+                ReleaseHighlightItem(
+                    icon = Icons.Rounded.HighQuality,
+                    title = "Clickable LIVE Badge, DVR Rewind & Instant Quality Switching",
+                    description = "Added a YouTube-style ● LIVE indicator (tap when rewound to jump straight back to live), DVR seekbar support, concurrent viewer count, and seamless live Quality (Auto + resolutions), Audio, and Captions switching."
+                )
+            )
+        ),
         VersionReleaseNote(
             versionName = "0.3.013",
             title = "Adaptive Launcher Icon Safe-Zone Fix",
