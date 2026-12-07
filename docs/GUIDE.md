@@ -152,7 +152,7 @@ PureTube is built to meet F-Droid's inclusion requirements:
 Apps that play YouTube without ads can't be listed on the Google Play Store. Because of that, **Google Play Protect** may show *"App scan recommended"* or *"Unrecognized app developer"* the first time you install PureTube.
 
 - **What to do:** tap **Scan app**, which normally finishes in a few seconds and reports the app as safe. Or tap **More details → Install anyway**.
-- **Why it only happens once:** every PureTube build, local or CI, is signed with the same project keystore ([`app/keystore/puretube.keystore`](../app/keystore/puretube.keystore)). Android already trusts that key after the first install, so updates install without the prompt.
+- **Why it only happens once:** every official PureTube release is signed with the same private release keystore (configured locally via `keystore.properties` — see [`keystore.properties.example`](../keystore.properties.example) — and via GitHub Actions Secrets in CI). Android already trusts that key after the first install, so updates install without the prompt.
 - **Release builds:** PureTube ships non-debuggable `assembleRelease` APKs with the dependency metadata blob disabled, which avoids debug-build heuristics.
 
 <details>
@@ -185,17 +185,28 @@ Versions below are read live from [`gradle/libs.versions.toml`](../gradle/libs.v
 ### Project layout
 
 ```text
-app/src/main/java/com/puretube/player/
-├── MainActivity.kt            # Entry point, share/intent handling, bottom navigation, PiP
-├── PureTubeApplication.kt
-├── data/                      # AppPreferences (settings) & Room watch-history database
-├── extractor/                 # NewPipeExtractor wrapper, OkHttp downloader, anti-throttle DataSource
-├── ui/
-│   ├── MainViewModel.kt
-│   ├── player/                # Video player screen & media notification manager
-│   ├── screens/               # Watch, History, Settings & Onboarding screens
-│   └── theme/                 # Material 3 / Material You theme
-└── updater/                   # GitHub release updater & in-app release notes
+PureTube/
+├── .github/
+│   ├── ISSUE_TEMPLATE/        # Bug report & feature request forms
+│   ├── PULL_REQUEST_TEMPLATE.md
+│   └── workflows/             # Automated release APK build & GitHub Release workflow
+├── app/src/main/java/com/puretube/player/
+│   ├── MainActivity.kt        # Entry point, share/intent handling, bottom navigation, PiP
+│   ├── PureTubeApplication.kt
+│   ├── data/                  # AppPreferences (settings) & Room watch-history database
+│   ├── extractor/             # NewPipeExtractor wrapper, OkHttp downloader, anti-throttle DataSource
+│   ├── ui/
+│   │   ├── MainViewModel.kt
+│   │   ├── player/            # Video player screen & media notification manager
+│   │   ├── screens/           # Watch, History, Settings & Onboarding screens
+│   │   └── theme/             # Material 3 / Material You theme
+│   └── updater/               # GitHub release updater & in-app release notes
+├── assets/                    # Official SVG logo & GitHub social preview banner
+├── docs/                      # Complete Guide documentation
+├── fastlane/                  # F-Droid / IzzyOnDroid store metadata & screenshots
+├── gradle/                    # Version catalog (libs.versions.toml) & verified Gradle wrapper
+├── CONTRIBUTING.md            # Contribution & FOSS compliance guidelines
+└── PROJECT_LOG.md             # Full version changelog
 ```
 
 ---
@@ -212,7 +223,7 @@ app/src/main/java/com/puretube/player/
 gradlew.bat assembleRelease
 ```
 
-The signed APK is written to `app/build/outputs/apk/release/app-release.apk`.
+The signed APK is written to `app/build/outputs/apk/release/app-release.apk`. See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for signing configuration, code style, and pull request guidelines.
 
 ---
 

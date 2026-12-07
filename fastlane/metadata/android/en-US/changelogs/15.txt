@@ -1,0 +1,1 @@
+- Added official Gradle wrapper SHA-256 integrity verification (`distributionSha256Sum`) for F-Droid compliance and supply-chain security.

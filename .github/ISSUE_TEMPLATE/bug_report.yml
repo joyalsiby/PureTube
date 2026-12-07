@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a playback issue, crash, or unexpected behavior in PureTube
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include enough detail to help reproduce it.
+
+  - type: input
+    id: app-version
+    attributes:
+      label: PureTube Version
+      description: Found at the bottom of the Watch screen or in Settings
+      placeholder: "e.g., v0.3.012"
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Device & Android Version
+      placeholder: "e.g., Pixel 8 · Android 15"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Paste or share a YouTube link ...
+        2. Tap Watch ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Sample link or additional context (optional)
+      description: If the issue only occurs on a specific video or playlist, share the link or relevant details.

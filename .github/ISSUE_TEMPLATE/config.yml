@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: PureTube Complete Guide
+    url: https://github.com/joyalsiby/PureTube/blob/main/docs/GUIDE.md
+    about: Features, gestures, installation, Play Protect info, and architecture
+  - name: Latest Releases & APK Downloads
+    url: https://github.com/joyalsiby/PureTube/releases
+    about: Download the newest signed release APK

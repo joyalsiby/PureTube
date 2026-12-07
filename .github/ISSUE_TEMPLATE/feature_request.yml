@@ -1,0 +1,33 @@
+name: Feature Request
+description: Suggest an improvement aligned with PureTube's ad-free, distraction-free philosophy
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        PureTube is intentionally **link-only** (no home feed, search bar, Shorts shelf, or algorithmic recommendations). Feature ideas that improve playback, accessibility, or Kids & Focus controls are always welcome!
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the use case or pain point.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How should this work in PureTube?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: alignment
+    attributes:
+      label: Philosophy check
+      options:
+        - label: This feature does not introduce feeds, search bars, Shorts, or recommendations
+          required: true
