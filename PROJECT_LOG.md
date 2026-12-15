@@ -4,6 +4,20 @@ This document tracks everything built, configured, and improved in the **PureTub
 
 ---
 
+## v0.3.016 — PiP Media Controls Fix & Background Play Without PiP
+
+1. **Fixed Picture-in-Picture (PiP) Media Controls & Native MediaSession Notification ([`VideoPlayerScreen.kt`](app/src/main/java/com/puretube/player/ui/player/VideoPlayerScreen.kt), [`MediaPlaybackNotificationManager.kt`](app/src/main/java/com/puretube/player/ui/player/MediaPlaybackNotificationManager.kt), [`MainActivity.kt`](app/src/main/java/com/puretube/player/MainActivity.kt)):**
+   - **Root Cause:** `MediaPlaybackNotificationManager.initialize()` was never invoked when opening the player, leaving the PiP `BroadcastReceiver`, `MediaSession`, and notification channel unregistered so PiP Play/Pause/Rewind/Forward buttons did not respond.
+   - **Fix:** Initialized `MediaPlaybackNotificationManager` across the full player lifetime (surviving playlist track switches without tearing down the receiver or session), attached `MediaStyleNotificationHelper.MediaStyle` with async video thumbnail artwork for Android Quick Settings and lockscreen controls, handled buffering-aware play/pause toggling, disabled `±10s` on non-seekable live streams, and kept `PictureInPictureParams` icons synced immediately with player state.
+
+2. **Background Audio Playback Without Opening PiP ([`MediaPlaybackService.kt`](app/src/main/java/com/puretube/player/ui/player/MediaPlaybackService.kt), [`AndroidManifest.xml`](app/src/main/AndroidManifest.xml), [`MainActivity.kt`](app/src/main/java/com/puretube/player/MainActivity.kt), [`VideoPlayerScreen.kt`](app/src/main/java/com/puretube/player/ui/player/VideoPlayerScreen.kt), [`SettingsScreen.kt`](app/src/main/java/com/puretube/player/ui/screens/SettingsScreen.kt)):**
+   - Added a `mediaPlayback` foreground service (`MediaPlaybackService`) so background audio stays alive reliably when leaving PureTube, switching apps, or locking the screen (and stops cleanly when swiped away from Recents).
+   - Added a 1-tap **Play in Background** headphones button in the player top bar (next to PiP) and a **Listen in background now** action in the player `⚙️` menu to minimize straight to background audio without entering PiP.
+   - When **Background Audio Playback** is enabled, leaving the app now skips Auto-PiP and goes directly to background audio (manual PiP still works anytime), disabling the video track on `ON_STOP` to save battery/data and re-enabling it seamlessly on `ON_START`.
+   - Bumped version to **`v0.3.016`** (`versionCode = 19`, `versionName = "0.3.016"`).
+
+---
+
 ## v0.3.015 — Keep Screen Awake During Video Playback Fix
 
 1. **Fixed Screen Timeout / Auto-Sleep During Active Playback ([`VideoPlayerScreen.kt`](app/src/main/java/com/puretube/player/ui/player/VideoPlayerScreen.kt)):**

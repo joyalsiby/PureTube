@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Lock
@@ -93,6 +94,23 @@ data class VersionReleaseNote(
 object AppReleaseNotes {
 
     val allReleases: List<VersionReleaseNote> = listOf(
+        VersionReleaseNote(
+            versionName = "0.3.016",
+            title = "PiP Media Controls Fix & Background Play Without PiP",
+            summary = "Fixed unresponsive Picture-in-Picture Play/Pause/Seek controls and added reliable background audio playback without needing to open PiP.",
+            highlights = listOf(
+                ReleaseHighlightItem(
+                    icon = Icons.Rounded.PictureInPictureAlt,
+                    title = "Working PiP Controls & Native MediaSession Panel",
+                    description = "Fixed Play, Pause, -10s, and +10s buttons in Picture-in-Picture mode, synced PiP button states immediately, and attached MediaStyle with video thumbnails for Quick Settings and lockscreen controls."
+                ),
+                ReleaseHighlightItem(
+                    icon = Icons.Rounded.Headphones,
+                    title = "Background Audio Play Without PiP",
+                    description = "Added a 1-tap headphones button in the player top bar and a dedicated mediaPlayback foreground service. When Background Audio Playback is on, pressing Home or locking the screen goes straight to audio-only playback without opening PiP."
+                )
+            )
+        ),
         VersionReleaseNote(
             versionName = "0.3.015",
             title = "Keep Screen Awake During Video Playback Fix",

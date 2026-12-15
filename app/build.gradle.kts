@@ -29,8 +29,8 @@ android {
         minSdk = 24
         targetSdk = 35
         // Version format: X.X.XXX (increment the 3-digit patch number unless 1st/2nd part is explicitly requested)
-        versionCode = 18
-        versionName = "0.3.015"
+        versionCode = 19
+        versionName = "0.3.016"
 
         vectorDrawables {
             useSupportLibrary = true

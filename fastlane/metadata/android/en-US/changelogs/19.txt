@@ -1,0 +1,2 @@
+- Fixed unresponsive Play, Pause, -10s, and +10s controls in Picture-in-Picture (PiP) mode and added MediaStyle Quick Settings / lockscreen media controls with video thumbnails.
+- Added reliable background audio playback without PiP via a mediaPlayback foreground service, a 1-tap headphones button in the player, and automatic Auto-PiP skip when Background Audio Playback is enabled.
