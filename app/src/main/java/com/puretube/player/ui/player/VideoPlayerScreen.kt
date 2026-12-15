@@ -115,6 +115,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -236,6 +237,7 @@ fun VideoPlayerScreen(
     selectedCaption: CaptionOption?,
     playbackSpeed: Float,
     backgroundPlayEnabled: Boolean = false,
+    autoPipOnHome: Boolean = true,
     isInPipMode: Boolean = false,
     initialSeekPositionMs: Long,
     initialFullscreenLandscape: Boolean = false,
@@ -247,12 +249,13 @@ fun VideoPlayerScreen(
     onSelectPlaylistVideo: (Int, Long) -> Unit = { _, _ -> },
     onPlayNextInPlaylist: (Long) -> Boolean = { false },
     onPlayPreviousInPlaylist: (Long) -> Boolean = { false },
-    onPlayerPlayingStateChanged: (Boolean) -> Unit = {},
+    onPipStateChanged: (isPlaying: Boolean, isSeekable: Boolean, backgroundPlayActive: Boolean) -> Unit = { _, _, _ -> },
     onSelectQuality: (VideoQualityOption, Long) -> Unit,
     onSelectAudioTrack: (AudioTrackOption, Long) -> Unit,
     onSelectCaption: (CaptionOption?, Long) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onToggleBackgroundPlay: (Boolean) -> Unit = {},
+    onRequestBackgroundPlay: () -> Unit = {},
     onRequestPipMode: () -> Boolean = { false },
     onProgressUpdate: (Long) -> Unit,
     onClosePlayer: (Long) -> Unit
@@ -364,24 +367,113 @@ fun VideoPlayerScreen(
             }
     }
 
-    // MediaSession & Notification Banner / Quick Settings Media Control Panel Indicator
-    val notificationManager = remember(context, exoPlayer, video.videoId) {
+    // Background audio session state (supports 1-tap "Play in background" without PiP)
+    var isSessionBackgroundPlay by remember { mutableStateOf(false) }
+    var wasStoppedInSessionBackground by remember { mutableStateOf(false) }
+    var isVideoTrackDisabledForBackground by remember { mutableStateOf(false) }
+    val effectiveBackgroundPlayEnabled = backgroundPlayEnabled || isSessionBackgroundPlay
+
+    val latestOnClosePlayer by rememberUpdatedState(onClosePlayer)
+    val latestOnPipStateChanged by rememberUpdatedState(onPipStateChanged)
+    val latestEffectiveBackgroundPlay by rememberUpdatedState(effectiveBackgroundPlayEnabled)
+
+    // Helper to keep VOD and Live DVR window timestamps synchronized with ExoPlayer
+    val syncPlayerTiming: () -> Unit = {
+        val liveNow = video.isLiveStream || exoPlayer.isCurrentMediaItemLive
+        isLiveStreamActive = liveNow
+        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        currentPositionMs = pos
+        bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(pos)
+
+        val timeline = exoPlayer.currentTimeline
+        if (liveNow && !timeline.isEmpty && exoPlayer.currentMediaItemIndex in 0 until timeline.windowCount) {
+            timeline.getWindow(exoPlayer.currentMediaItemIndex, timelineWindow)
+            val winDur = timelineWindow.durationMs.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+            durationMs = winDur
+            isLiveSeekable = timelineWindow.isSeekable && winDur > 15_000L
+            val liveEdgePos = when {
+                timelineWindow.defaultPositionMs != C.TIME_UNSET && timelineWindow.defaultPositionMs > 0L ->
+                    timelineWindow.defaultPositionMs
+                winDur > 0L -> winDur
+                else -> pos
+            }
+            behindLiveMs = (liveEdgePos - pos).coerceAtLeast(0L)
+        } else {
+            isLiveSeekable = exoPlayer.isCurrentMediaItemSeekable
+            behindLiveMs = 0L
+            if (exoPlayer.duration > 0L && exoPlayer.duration != C.TIME_UNSET) {
+                durationMs = exoPlayer.duration
+            }
+        }
+    }
+
+    val syncPipRemoteControls: () -> Unit = {
+        val effectivelyPlaying = exoPlayer.isPlaying ||
+            (exoPlayer.playWhenReady && exoPlayer.playbackState == Player.STATE_BUFFERING)
+        val canSeek = !isLiveStreamActive || isLiveSeekable
+        latestOnPipStateChanged(effectivelyPlaying, canSeek, latestEffectiveBackgroundPlay)
+    }
+
+    val latestSyncPlayerTiming by rememberUpdatedState(syncPlayerTiming)
+    val latestSyncPipRemoteControls by rememberUpdatedState(syncPipRemoteControls)
+
+    // MediaSession, Foreground Service & Notification Banner / Quick Settings Media Control Panel
+    val notificationManager = remember(context, exoPlayer) {
         MediaPlaybackNotificationManager(
             context = context,
             exoPlayer = exoPlayer,
-            videoTitle = video.title,
-            uploaderName = video.uploaderName,
+            initialTitle = video.title,
+            initialUploaderName = video.uploaderName,
+            initialThumbnailUrl = video.thumbnailUrl,
+            onPlaybackCommandHandled = {
+                latestSyncPlayerTiming()
+                latestSyncPipRemoteControls()
+            },
             onStopAndClosePlayer = {
-                onClosePlayer(exoPlayer.currentPosition)
+                latestOnClosePlayer(if (exoPlayer.isCurrentMediaItemLive) 0L else exoPlayer.currentPosition)
             }
         )
     }
 
     DisposableEffect(notificationManager) {
-        notificationManager.updateNotification()
+        notificationManager.initialize()
         onDispose {
             notificationManager.release()
         }
+    }
+
+    LaunchedEffect(notificationManager, video.videoId, video.title, video.uploaderName, video.thumbnailUrl) {
+        notificationManager.updateMetadata(
+            title = video.title,
+            uploader = video.uploaderName,
+            newThumbnailUrl = video.thumbnailUrl
+        )
+    }
+
+    val startBackgroundPlaybackNow: () -> Unit = {
+        isSessionBackgroundPlay = true
+        if (!exoPlayer.isPlaying && exoPlayer.playbackState != Player.STATE_BUFFERING) {
+            if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                if (isLiveStreamActive) {
+                    exoPlayer.seekToDefaultPosition()
+                    exoPlayer.prepare()
+                } else {
+                    exoPlayer.seekTo(0L)
+                }
+            }
+            exoPlayer.play()
+        }
+        notificationManager.updateNotification()
+        Toast.makeText(context, "Playing audio in background", Toast.LENGTH_SHORT).show()
+        onRequestBackgroundPlay()
+    }
+
+    // Keep PiP remote action icons & auto-enter state continuously synced with playback & settings
+    val isEffectivelyPlaying = isPlaying ||
+        (playWhenReadyState && playbackState == Player.STATE_BUFFERING)
+    val canSeekNowForPip = !isLiveStreamActive || isLiveSeekable
+    LaunchedEffect(isEffectivelyPlaying, canSeekNowForPip, effectiveBackgroundPlayEnabled, autoPipOnHome) {
+        latestOnPipStateChanged(isEffectivelyPlaying, canSeekNowForPip, effectiveBackgroundPlayEnabled)
     }
 
     // Manage immersive system bars & screen orientation
@@ -427,36 +519,6 @@ fun VideoPlayerScreen(
         onDispose {
             composeView.keepScreenOn = false
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-    }
-
-    // Helper to keep VOD and Live DVR window timestamps synchronized with ExoPlayer
-    val syncPlayerTiming: () -> Unit = {
-        val liveNow = video.isLiveStream || exoPlayer.isCurrentMediaItemLive
-        isLiveStreamActive = liveNow
-        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-        currentPositionMs = pos
-        bufferedPositionMs = exoPlayer.bufferedPosition.coerceAtLeast(pos)
-
-        val timeline = exoPlayer.currentTimeline
-        if (liveNow && !timeline.isEmpty && exoPlayer.currentMediaItemIndex in 0 until timeline.windowCount) {
-            timeline.getWindow(exoPlayer.currentMediaItemIndex, timelineWindow)
-            val winDur = timelineWindow.durationMs.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-            durationMs = winDur
-            isLiveSeekable = timelineWindow.isSeekable && winDur > 15_000L
-            val liveEdgePos = when {
-                timelineWindow.defaultPositionMs != C.TIME_UNSET && timelineWindow.defaultPositionMs > 0L ->
-                    timelineWindow.defaultPositionMs
-                winDur > 0L -> winDur
-                else -> pos
-            }
-            behindLiveMs = (liveEdgePos - pos).coerceAtLeast(0L)
-        } else {
-            isLiveSeekable = exoPlayer.isCurrentMediaItemSeekable
-            behindLiveMs = 0L
-            if (exoPlayer.duration > 0L && exoPlayer.duration != C.TIME_UNSET) {
-                durationMs = exoPlayer.duration
-            }
         }
     }
 
@@ -604,6 +666,10 @@ fun VideoPlayerScreen(
             } else if (isNewVideo) {
                 paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             }
+            val keepVideoDisabledInBg = !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                effectiveBackgroundPlayEnabled
+            isVideoTrackDisabledForBackground = keepVideoDisabledInBg
+            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, keepVideoDisabledInBg)
             exoPlayer.trackSelectionParameters = paramsBuilder.build()
 
             if (video.isLiveStream) {
@@ -656,14 +722,16 @@ fun VideoPlayerScreen(
         val listener = object : Player.Listener {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 playWhenReadyState = playWhenReady
+                syncPipRemoteControls()
+                notificationManager.updateNotification()
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
                 playWhenReadyState = exoPlayer.playWhenReady
-                onPlayerPlayingStateChanged(playing)
-                notificationManager.updateNotification()
                 syncPlayerTiming()
+                syncPipRemoteControls()
+                notificationManager.updateNotification()
                 if (!playing && !isLiveStreamActive && currentPositionMs > 0L) {
                     onProgressUpdate(currentPositionMs)
                 }
@@ -674,8 +742,9 @@ fun VideoPlayerScreen(
                 if (state == Player.STATE_READY) {
                     playerErrorMessage = null
                 }
-                notificationManager.updateNotification()
                 syncPlayerTiming()
+                syncPipRemoteControls()
+                notificationManager.updateNotification()
                 if (state == Player.STATE_ENDED && !isLoopEnabled && !isLiveStreamActive && activePlaylist != null) {
                     if (activePlaylistIndex + 1 < activePlaylist.videos.size) {
                         onPlayNextInPlaylist(0L)
@@ -685,6 +754,7 @@ fun VideoPlayerScreen(
 
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
                 syncPlayerTiming()
+                syncPipRemoteControls()
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -842,35 +912,78 @@ fun VideoPlayerScreen(
     // Closeable PiP handling:
     // When user closes/dismisses the floating PiP window (X button or swipe down), PiP mode exits while
     // the Activity lifecycle is NOT STARTED. If Background Play is OFF, pause playback immediately like YouTube!
+    // If Background Play is ON, detach the video track so audio continues cleanly in the background.
     var wasInPipMode by remember { mutableStateOf(false) }
-    LaunchedEffect(isInPipMode) {
+    LaunchedEffect(isInPipMode, effectiveBackgroundPlayEnabled) {
         if (isInPipMode) {
             wasInPipMode = true
         } else if (wasInPipMode) {
             wasInPipMode = false
             val isAppForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            if (!isAppForeground && !backgroundPlayEnabled) {
-                exoPlayer.pause()
-                if (!isLiveStreamActive) {
-                    onProgressUpdate(exoPlayer.currentPosition)
+            if (!isAppForeground) {
+                if (!effectiveBackgroundPlayEnabled) {
+                    exoPlayer.pause()
+                    if (!isLiveStreamActive) {
+                        onProgressUpdate(exoPlayer.currentPosition)
+                    }
+                    notificationManager.updateNotification()
+                } else if (!isVideoTrackDisabledForBackground) {
+                    isVideoTrackDisabledForBackground = true
+                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                        .buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                        .build()
+                    notificationManager.updateNotification()
                 }
-                notificationManager.updateNotification()
             }
         }
     }
 
-    // Handle background audio & Picture-in-Picture (PiP) when app goes to background
-    DisposableEffect(lifecycleOwner, backgroundPlayEnabled, isInPipMode, isLiveStreamActive) {
+    // Handle background audio & Picture-in-Picture (PiP) across app lifecycle transitions
+    DisposableEffect(lifecycleOwner, effectiveBackgroundPlayEnabled, isInPipMode, isLiveStreamActive) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                if (!isLiveStreamActive) {
-                    onProgressUpdate(exoPlayer.currentPosition)
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (!isLiveStreamActive) {
+                        onProgressUpdate(exoPlayer.currentPosition)
+                    }
+                    val inPipNow = isInPipMode || (activity?.isInPictureInPictureMode == true)
+                    if (!inPipNow) {
+                        if (effectiveBackgroundPlayEnabled) {
+                            if (isSessionBackgroundPlay) {
+                                wasStoppedInSessionBackground = true
+                            }
+                            // Disable video decoding while screen is off or in another app to save battery/data
+                            if (!isVideoTrackDisabledForBackground) {
+                                isVideoTrackDisabledForBackground = true
+                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                    .buildUpon()
+                                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                                    .build()
+                            }
+                            notificationManager.updateNotification()
+                        } else {
+                            exoPlayer.pause()
+                            notificationManager.updateNotification()
+                        }
+                    }
                 }
-                val inPipNow = isInPipMode || (activity?.isInPictureInPictureMode == true)
-                if (!inPipNow && !backgroundPlayEnabled) {
-                    exoPlayer.pause()
-                    notificationManager.updateNotification()
+                Lifecycle.Event.ON_START -> {
+                    if (isVideoTrackDisabledForBackground) {
+                        isVideoTrackDisabledForBackground = false
+                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                            .buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                            .build()
+                    }
                 }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (wasStoppedInSessionBackground) {
+                        wasStoppedInSessionBackground = false
+                        isSessionBackgroundPlay = false
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1786,6 +1899,20 @@ fun VideoPlayerScreen(
                                 }
                             }
 
+                            // 1-Tap Background Audio Play Button (minimizes straight to background without PiP)
+                            IconButton(
+                                onClick = {
+                                    startBackgroundPlaybackNow()
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Headphones,
+                                    contentDescription = "Play in background (no PiP)",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+
                             // Picture-in-Picture (PiP) Top Bar Icon Button
                             IconButton(
                                 onClick = {
@@ -2504,7 +2631,17 @@ fun VideoPlayerScreen(
                         icon = Icons.Rounded.Headphones,
                         label = if (backgroundPlayEnabled) "Bg Play: On" else "Bg Play: Off",
                         isHighlighted = backgroundPlayEnabled,
-                        onClick = { onToggleBackgroundPlay(!backgroundPlayEnabled) }
+                        onClick = {
+                            val nextEnabled = !backgroundPlayEnabled
+                            onToggleBackgroundPlay(nextEnabled)
+                            if (nextEnabled) {
+                                Toast.makeText(
+                                    context,
+                                    "Background play On · Leave app or lock screen to keep listening",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     )
 
                     YouTubeActionChip(
@@ -2818,7 +2955,7 @@ fun VideoPlayerScreen(
                             color = Color.White
                         )
                         Text(
-                            text = "Keep audio playing when screen is off or in another app",
+                            text = "Keep audio playing when leaving app or screen is off (no PiP needed)",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.65f)
                         )
@@ -2831,7 +2968,18 @@ fun VideoPlayerScreen(
                     )
                 }
 
-                // 7. Picture-in-Picture (PiP) mode
+                // 7b. 1-Tap Listen in background immediately (no PiP window)
+                YouTubeSettingsRow(
+                    icon = Icons.Rounded.Headphones,
+                    title = "Listen in background now",
+                    valueText = "Audio only",
+                    onClick = {
+                        showSettingsSheet = false
+                        startBackgroundPlaybackNow()
+                    }
+                )
+
+                // 8. Picture-in-Picture (PiP) mode
                 YouTubeSettingsRow(
                     icon = Icons.Rounded.PictureInPictureAlt,
                     title = "Picture-in-Picture (PiP)",

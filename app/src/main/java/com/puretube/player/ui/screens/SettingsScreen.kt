@@ -466,7 +466,7 @@ fun SettingsScreen(
                     SettingsSwitchItem(
                         icon = Icons.Rounded.Headphones,
                         title = "Background Audio Playback",
-                        subtitle = "Off by default · Keep audio playing when screen is off or PiP is closed",
+                        subtitle = "Keep audio playing when leaving the app or turning off the screen — no PiP needed",
                         checked = settings.backgroundPlayEnabled,
                         onCheckedChange = onUpdateBackgroundPlay
                     )
@@ -476,7 +476,11 @@ fun SettingsScreen(
                     SettingsSwitchItem(
                         icon = Icons.Rounded.PictureInPictureAlt,
                         title = "Auto Picture-in-Picture (PiP)",
-                        subtitle = "Float video in a closeable window when leaving app while playing",
+                        subtitle = if (settings.backgroundPlayEnabled) {
+                            "Skipped on Home while Background Audio Playback is On (tap PiP in player anytime)"
+                        } else {
+                            "Float video in a closeable window when leaving app while playing"
+                        },
                         checked = settings.autoPipOnHome,
                         onCheckedChange = onUpdateAutoPip
                     )

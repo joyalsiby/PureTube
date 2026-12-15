@@ -76,6 +76,9 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private var isInPipModeState by mutableStateOf(false)
     private var isPlayerCurrentlyPlaying: Boolean = true
+    private var isPlayerCurrentlySeekable: Boolean = true
+    private var isBackgroundPlayActive: Boolean = false
+    private var suppressNextAutoPip: Boolean = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -107,7 +110,8 @@ class MainActivity : ComponentActivity() {
                     viewModel = viewModel,
                     isInPipMode = isInPipModeState,
                     onRequestPipMode = ::enterPipIfSupported,
-                    onPlayerPlayingStateChanged = ::updatePipRemoteActions
+                    onRequestBackgroundPlay = ::enterBackgroundPlayback,
+                    onPipStateChanged = ::updatePipState
                 )
             }
         }
@@ -133,10 +137,20 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (suppressNextAutoPip) {
+            suppressNextAutoPip = false
+            isBackgroundPlayActive = viewModel.uiState.value.backgroundPlayEnabled
+            applyPipParams()
+        }
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // Automatically enter Picture-in-Picture (PiP) mode when leaving the app while watching a video
-        if (viewModel.uiState.value.activeVideo != null && viewModel.appSettings.value.autoPipOnHome) {
+        // Automatically enter Picture-in-Picture (PiP) mode when leaving the app while watching a video,
+        // unless Background Play is active (which keeps audio playing in the background without PiP).
+        if (shouldAutoEnterPip()) {
             enterPipIfSupported()
         }
     }
@@ -149,24 +163,52 @@ class MainActivity : ComponentActivity() {
         isInPipModeState = isInPictureInPictureMode
     }
 
-    fun updatePipRemoteActions(isPlaying: Boolean) {
+    private fun shouldAutoEnterPip(): Boolean {
+        return viewModel.uiState.value.activeVideo != null &&
+            isPlayerCurrentlyPlaying &&
+            viewModel.appSettings.value.autoPipOnHome &&
+            !isBackgroundPlayActive &&
+            !suppressNextAutoPip
+    }
+
+    fun updatePipState(
+        isPlaying: Boolean,
+        isSeekable: Boolean = true,
+        backgroundPlayActive: Boolean = viewModel.appSettings.value.backgroundPlayEnabled
+    ) {
         isPlayerCurrentlyPlaying = isPlaying
+        isPlayerCurrentlySeekable = isSeekable
+        isBackgroundPlayActive = backgroundPlayActive
+        applyPipParams()
+    }
+
+    private fun applyPipParams() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
 
         runCatching {
             val paramsBuilder = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, 9))
-                .setActions(MediaPlaybackNotificationManager.buildPipRemoteActions(this, isPlaying))
+                .setActions(
+                    MediaPlaybackNotificationManager.buildPipRemoteActions(
+                        context = this,
+                        isPlaying = isPlayerCurrentlyPlaying,
+                        isSeekable = isPlayerCurrentlySeekable
+                    )
+                )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 paramsBuilder.setSeamlessResizeEnabled(true)
-                val autoEnter = viewModel.uiState.value.activeVideo != null &&
-                    viewModel.appSettings.value.autoPipOnHome &&
-                    isPlaying
-                paramsBuilder.setAutoEnterEnabled(autoEnter)
+                paramsBuilder.setAutoEnterEnabled(shouldAutoEnterPip())
             }
             setPictureInPictureParams(paramsBuilder.build())
         }
+    }
+
+    fun enterBackgroundPlayback() {
+        suppressNextAutoPip = true
+        isBackgroundPlayActive = true
+        applyPipParams()
+        moveTaskToBack(true)
     }
 
     fun enterPipIfSupported(): Boolean {
@@ -179,12 +221,14 @@ class MainActivity : ComponentActivity() {
                 .setAspectRatio(Rational(16, 9))
                 .setActions(
                     MediaPlaybackNotificationManager.buildPipRemoteActions(
-                        this,
-                        isPlayerCurrentlyPlaying
+                        context = this,
+                        isPlaying = isPlayerCurrentlyPlaying,
+                        isSeekable = isPlayerCurrentlySeekable
                     )
                 )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 paramsBuilder.setSeamlessResizeEnabled(true)
+                paramsBuilder.setAutoEnterEnabled(shouldAutoEnterPip())
             }
             enterPictureInPictureMode(paramsBuilder.build())
         }.getOrDefault(false)
@@ -211,7 +255,8 @@ fun PureTubeApp(
     viewModel: MainViewModel,
     isInPipMode: Boolean = false,
     onRequestPipMode: () -> Boolean = { false },
-    onPlayerPlayingStateChanged: (Boolean) -> Unit = {}
+    onRequestBackgroundPlay: () -> Unit = {},
+    onPipStateChanged: (isPlaying: Boolean, isSeekable: Boolean, backgroundPlayActive: Boolean) -> Unit = { _, _, _ -> }
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val appSettings by viewModel.appSettings.collectAsState()
@@ -228,6 +273,7 @@ fun PureTubeApp(
             selectedCaption = uiState.selectedCaption,
             playbackSpeed = uiState.playbackSpeed,
             backgroundPlayEnabled = uiState.backgroundPlayEnabled,
+            autoPipOnHome = appSettings.autoPipOnHome,
             isInPipMode = isInPipMode,
             initialSeekPositionMs = uiState.initialSeekPositionMs,
             initialFullscreenLandscape = appSettings.autoFullscreenOnPlay,
@@ -245,7 +291,7 @@ fun PureTubeApp(
             onPlayPreviousInPlaylist = { currentPos ->
                 viewModel.playPreviousInPlaylist(currentPos)
             },
-            onPlayerPlayingStateChanged = onPlayerPlayingStateChanged,
+            onPipStateChanged = onPipStateChanged,
             onSelectQuality = { quality, currentPos ->
                 viewModel.selectQuality(quality, currentPos)
             },
@@ -261,12 +307,13 @@ fun PureTubeApp(
             onToggleBackgroundPlay = { enabled ->
                 viewModel.setBackgroundPlayEnabled(enabled)
             },
+            onRequestBackgroundPlay = onRequestBackgroundPlay,
             onRequestPipMode = onRequestPipMode,
             onProgressUpdate = { currentPos ->
                 viewModel.savePlaybackProgress(activeVideo.videoId, currentPos)
             },
             onClosePlayer = { finalPos ->
-                onPlayerPlayingStateChanged(false)
+                onPipStateChanged(false, true, false)
                 viewModel.closePlayer(finalPos)
             }
         )

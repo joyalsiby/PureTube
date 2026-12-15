@@ -72,9 +72,9 @@ Built on **AndroidX Media3 (ExoPlayer)** with a YouTube-style Material 3 UI ([`V
 
 ### 🔔 Background Play, PiP & Media Controls
 
-- **Picture-in-Picture.** Leave the app while a video is playing and it floats into a closeable 16:9 PiP window with `-10s`, play/pause, and `+10s` controls. Closing PiP pauses playback, the same way YouTube does.
-- **Background audio.** Off by default. Turn it on to keep audio playing with the screen off or after PiP is closed.
-- **Media notification & lockscreen controls.** Integrates with Android's `MediaSession`, so title, channel, artwork, seekbar, `±10s`, play/pause, and close all appear in the Quick Settings media panel and on the lockscreen ([`MediaPlaybackNotificationManager.kt`](../app/src/main/java/com/puretube/player/ui/player/MediaPlaybackNotificationManager.kt)).
+- **Background audio (no PiP required).** Tap the **headphones** button in the player top bar (or **Listen in background now** in ⚙️) to minimize straight to audio-only playback without opening PiP. Or enable **Background Audio Playback** (in Settings, the `Bg Play` chip, or ⚙️) so leaving the app, switching apps, closing PiP, or locking the screen automatically keeps audio playing in the background via a `mediaPlayback` foreground service ([`MediaPlaybackService.kt`](../app/src/main/java/com/puretube/player/ui/player/MediaPlaybackService.kt)) while pausing video decoding to save battery.
+- **Picture-in-Picture.** When Background Audio Playback is off, leaving the app while a video is playing floats it into a closeable 16:9 PiP window with `-10s`, play/pause, and `+10s` controls (and you can still tap the **PiP** button manually at any time). Closing PiP pauses playback when Background Play is off, the same way YouTube does.
+- **Media notification & lockscreen controls.** Integrates with Android's `MediaSession` and `MediaStyle`, so title, channel, video thumbnail, seekbar, `±10s`, play/pause, and close all appear in the Quick Settings media panel and on the lockscreen ([`MediaPlaybackNotificationManager.kt`](../app/src/main/java/com/puretube/player/ui/player/MediaPlaybackNotificationManager.kt)).
 
 ### 📋 Playlists, Clipboard & History
 
